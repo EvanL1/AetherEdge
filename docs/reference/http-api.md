@@ -184,7 +184,10 @@ operation-specific authorization:
   JWT with `uplink.config.manage` and `x-aether-confirmed: true`. The MQTT
   configuration also holds the forwarding filters and the internal service
   URLs the uplink calls with its own credential, so this permission decides
-  what leaves the site and where that credential is sent;
+  what leaves the site. Those URLs (`alarm_url`, `automation_url`) must be
+  origin-only `http` URLs on an explicit loopback port; any other value is
+  refused with 400, and a stored value that is not is replaced by its default
+  when the uplink starts;
 - upstream publishes a caller triggers (`POST /uplink/alarm/broadcast`, which
   queues the supplied alarm message, and `POST /uplink/inst-sync`, which sends
   the instance list) require an Admin or Engineer Bearer JWT with
