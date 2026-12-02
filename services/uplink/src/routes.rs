@@ -311,12 +311,15 @@ async fn mqtt_get_config(State(state): State<Arc<AppState>>) -> Json<Value> {
 /// window of a few seconds; events already accepted into the local outbox remain
 /// queued. Use this endpoint to change broker, authentication, TLS enablement,
 /// reconnect, and forwarding settings. Certificate files use the dedicated
-/// certificate endpoints. If the new parameters are invalid and the connection
+/// certificate endpoints. `alarm_url` and `automation_url` must be origin-only
+/// HTTP URLs on an explicit loopback port, because the uplink sends its own
+/// service credential to `automation_url`. If the new parameters are invalid and the connection
 /// fails, uplink remains disconnected until a correct configuration is submitted.
 #[utoipa::path(post, path = "/netApi/mqtt/config", tag = "MQTT",
     request_body = NetConfig,
     responses(
         (status = 200, description = "Configuration saved; reconnecting"),
+        (status = 400, description = "`alarm_url` or `automation_url` is not an origin-only HTTP URL on an explicit loopback port"),
         (status = 500, description = "Failed to save configuration"),
     ))]
 async fn mqtt_update_config(
@@ -326,7 +329,13 @@ async fn mqtt_update_config(
     let new_cfg = {
         let current_cfg = state.config.read().await;
         request.into_runtime(&current_cfg)
-    };
+    }
+    .map_err(|message| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"success": false, "message": message})),
+        )
+    })?;
     if let Err(e) = db_config::save_config(&state.sqlite, &new_cfg).await {
         error!("Save config failed: {}", e);
         return Err((

@@ -1,7 +1,7 @@
 /// uplink runtime configuration stored in the shared SQLite database.
 use sqlx::SqlitePool;
 use std::borrow::Cow;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config_model::UplinkConfig;
 
@@ -154,6 +154,12 @@ pub async fn load_config(pool: &SqlitePool) -> anyhow::Result<UplinkConfig> {
         automation_url: get("automation_url", "http://localhost:6002"),
     };
     cfg.normalize();
+    for field in cfg.reset_invalid_internal_service_urls() {
+        warn!(
+            field,
+            "stored {field} is not an origin-only HTTP URL on a loopback port; using the default"
+        );
+    }
     Ok(cfg)
 }
 

@@ -36,7 +36,9 @@ pub struct NetConfig {
 }
 
 impl NetConfig {
-    pub fn into_runtime(self, current: &UplinkConfig) -> UplinkConfig {
+    /// Builds the runtime configuration, refusing an internal service URL
+    /// that is not on this host.
+    pub fn into_runtime(self, current: &UplinkConfig) -> Result<UplinkConfig, String> {
         let mut config = UplinkConfig {
             product_sn: self.product_sn,
             device_sn: self.device_sn,
@@ -61,7 +63,8 @@ impl NetConfig {
             automation_url: self.automation_url,
         };
         config.normalize();
-        config
+        config.validate_internal_service_urls()?;
+        Ok(config)
     }
 }
 
@@ -197,15 +200,71 @@ mod tests {
             ..UplinkConfig::default()
         };
         assert_eq!(
-            request(None).into_runtime(&current).password,
+            request(None)
+                .into_runtime(&current)
+                .expect("default request is valid")
+                .password,
             current.password
         );
         assert_eq!(
             request(Some(String::new()))
                 .into_runtime(&current)
+                .expect("default request is valid")
                 .password
                 .as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn an_internal_service_url_off_this_host_is_refused() {
+        let current = UplinkConfig::default();
+        for url in [
+            "http://attacker.example:6002",
+            "https://127.0.0.1:6002",
+            "http://10.0.0.5:6002",
+            "http://127.0.0.1",
+            "http://user:secret@127.0.0.1:6002",
+            "http://127.0.0.1:6002/elsewhere",
+            "http://127.0.0.1:6002/?next=x",
+            "not a url",
+        ] {
+            let automation = NetConfig {
+                automation_url: url.to_string(),
+                ..request(None)
+            };
+            let error = automation
+                .into_runtime(&current)
+                .expect_err("automation URL off this host must be refused");
+            assert!(error.contains("automation_url"), "{url}: {error}");
+
+            let alarm = NetConfig {
+                alarm_url: url.to_string(),
+                ..request(None)
+            };
+            let error = alarm
+                .into_runtime(&current)
+                .expect_err("alarm URL off this host must be refused");
+            assert!(error.contains("alarm_url"), "{url}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_internal_service_url_on_a_loopback_port_is_accepted() {
+        let current = UplinkConfig::default();
+        for url in [
+            "http://localhost:6002",
+            "http://127.0.0.1:16002/",
+            "http://[::1]:6002",
+        ] {
+            let config = NetConfig {
+                automation_url: url.to_string(),
+                alarm_url: url.to_string(),
+                ..request(None)
+            }
+            .into_runtime(&current)
+            .expect("loopback URL is accepted");
+            assert_eq!(config.automation_url, url);
+        }
     }
 }
