@@ -605,7 +605,7 @@ pub struct RuntimeManifestReport {
 impl RuntimeManifestReport {
     fn validate(&self) -> Result<(), CloudLinkCodecError> {
         canonical_u64(&self.observed_at_ms, "payload.observed_at_ms")?;
-        let wire: RuntimeManifestWire = serde_json::from_value(self.manifest.clone())?;
+        let wire = RuntimeManifestWire::deserialize(&self.manifest)?;
         if semver::Version::parse(&wire.aether_version)
             .ok()
             .is_none_or(|version| version.to_string() != wire.aether_version)
@@ -849,11 +849,9 @@ fn validate_business_payload(
 ) -> Result<(), CloudLinkCodecError> {
     match kind {
         CloudLinkMessageKind::RuntimeManifestReport => {
-            serde_json::from_value::<RuntimeManifestReport>(payload.clone())?.validate()
+            RuntimeManifestReport::deserialize(payload)?.validate()
         },
-        CloudLinkMessageKind::TelemetryBatch => {
-            serde_json::from_value::<TelemetryBatch>(payload.clone())?.validate()
-        },
+        CloudLinkMessageKind::TelemetryBatch => TelemetryBatch::deserialize(payload)?.validate(),
         CloudLinkMessageKind::IntegrationTopologySnapshot => {
             let bytes = serde_json_canonicalizer::to_vec(payload)
                 .map_err(|source| CloudLinkCodecError::CanonicalJson { source })?;
@@ -866,9 +864,7 @@ fn validate_business_payload(
             IntegrationContractCodec::decode_observation_batch_wire(&bytes)?;
             Ok(())
         },
-        CloudLinkMessageKind::DataLoss => {
-            serde_json::from_value::<DataLossPayload>(payload.clone())?.validate()
-        },
+        CloudLinkMessageKind::DataLoss => DataLossPayload::deserialize(payload)?.validate(),
     }
 }
 

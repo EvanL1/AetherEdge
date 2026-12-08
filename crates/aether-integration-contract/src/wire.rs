@@ -143,7 +143,7 @@ where
 {
     struct FoundationFloatVisitor;
 
-    impl<'de> Visitor<'de> for FoundationFloatVisitor {
+    impl Visitor<'_> for FoundationFloatVisitor {
         type Value = f64;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

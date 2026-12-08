@@ -279,11 +279,15 @@ fn same_execution_definition(
             (Ok(left), Ok(right)) if left == right)
 }
 
-fn trigger_subscriptions(trigger: &TriggerConfig) -> HashSet<PointRef> {
+fn trigger_points(trigger: &TriggerConfig) -> &[PointRef] {
     match trigger {
-        TriggerConfig::OnChange { point_refs, .. } => point_refs.iter().copied().collect(),
-        TriggerConfig::Interval { .. } => HashSet::new(),
+        TriggerConfig::OnChange { point_refs, .. } => point_refs,
+        TriggerConfig::Interval { .. } => &[],
     }
+}
+
+fn trigger_subscriptions(trigger: &TriggerConfig) -> HashSet<PointRef> {
+    trigger_points(trigger).iter().copied().collect()
 }
 
 impl ScheduledRule {
@@ -700,11 +704,8 @@ impl RuleScheduler {
             rules
                 .iter()
                 .filter(|s| s.rule.enabled)
-                .filter_map(|s| match &s.trigger {
-                    TriggerConfig::OnChange { point_refs, .. } => Some(point_refs.clone()),
-                    _ => None,
-                })
-                .flatten()
+                .flat_map(|s| trigger_points(&s.trigger))
+                .copied()
                 .collect()
         };
 
@@ -1119,11 +1120,8 @@ impl RuleScheduler {
                 .filter(|scheduled| {
                     scheduled.rule.enabled && rule_id_set.contains(&scheduled.rule.id)
                 })
-                .filter_map(|scheduled| match &scheduled.trigger {
-                    TriggerConfig::OnChange { point_refs, .. } => Some(point_refs.clone()),
-                    TriggerConfig::Interval { .. } => None,
-                })
-                .flatten()
+                .flat_map(|scheduled| trigger_points(&scheduled.trigger))
+                .copied()
                 .collect()
         };
         if subscriptions.is_empty() {

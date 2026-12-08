@@ -435,9 +435,10 @@ fn build_uplink_generation(
 ) -> PortResult<UplinkTopologyGeneration> {
     let digest = snapshot.digest();
     let groups = logical_groups_from_snapshot(&snapshot)?;
+    let (point_manifest, health_manifest, _, _) = snapshot.into_parts();
     let read = open_read_topology(
-        Arc::new(snapshot.point_manifest().clone()),
-        Arc::new(snapshot.health_manifest().clone()),
+        Arc::new(point_manifest),
+        Arc::new(health_manifest),
         &config.shm_path,
         &config.channel_health_shm_path,
         Duration::from_millis(config.shm_writer_stale_after_ms),

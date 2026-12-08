@@ -390,7 +390,7 @@ pub fn draw_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, state: &To
     );
 }
 
-fn focused_block<'a>(title: &'a str, focused: bool) -> Block<'a> {
+fn focused_block(title: &str, focused: bool) -> Block<'_> {
     let style = if focused {
         Style::default().fg(Color::Cyan)
     } else {

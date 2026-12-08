@@ -124,7 +124,7 @@ pub(crate) fn parse_point_mapping(
     Ok(mapping)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct BacnetPointConfig {
     pub(crate) point_id: u32,
     pub(crate) point_type: PointType,
@@ -165,11 +165,6 @@ impl BacnetChannel {
         })
     }
 
-    fn next_invoke_id(&mut self) -> u8 {
-        self.invoke_id = self.invoke_id.wrapping_add(1);
-        self.invoke_id
-    }
-
     /// Sends one confirmed request and waits for the reply that answers it.
     ///
     /// UDP carries no request/response pairing of its own, so a reply that
@@ -177,7 +172,7 @@ impl BacnetChannel {
     /// caller desynchronised the channel permanently: every later read pulled
     /// the previous point's reply, failed its invoke-ID check, and pushed the
     /// mismatch one point further along. One timeout cost every later poll.
-    async fn transact(&mut self, invoke_id: u8, apdu: &[u8]) -> Result<Vec<u8>> {
+    async fn transact(&self, invoke_id: u8, apdu: &[u8]) -> Result<Vec<u8>> {
         let socket = self.socket.as_ref().ok_or(GatewayError::NotConnected)?;
         let packet = encode_bvlc(apdu)?;
         let timeout_duration = Duration::from_millis(self.params.timeout_ms);
@@ -203,8 +198,7 @@ impl BacnetChannel {
         }
     }
 
-    async fn read_point(&mut self, point: &BacnetPointConfig) -> Result<Value> {
-        let invoke_id = self.next_invoke_id();
+    async fn read_point(&self, invoke_id: u8, point: &BacnetPointConfig) -> Result<Value> {
         let request = encode_read_property(invoke_id, &point.mapping)?;
         let response = self.transact(invoke_id, &request).await?;
         let raw = decode_read_property_ack(&response, invoke_id)?;
@@ -221,9 +215,8 @@ impl BacnetChannel {
             .points
             .iter()
             .find(|point| point.point_id == point_id && point.point_type == point_type)
-            .cloned()
             .ok_or_else(|| GatewayError::PointNotFound(point_id.to_string()))?;
-        let invoke_id = self.next_invoke_id();
+        let invoke_id = next_invoke_id(&mut self.invoke_id);
         let wire_value = match point_type {
             PointType::Control => {
                 if point.reverse {
@@ -342,12 +335,13 @@ impl ChannelRuntime for BacnetChannel {
 
         let mut batch = DataBatch::with_capacity(self.points.len());
         let mut failures = Vec::new();
-        for point in
-            self.points.clone().into_iter().filter(|point| {
-                matches!(point.point_type, PointType::Telemetry | PointType::Signal)
-            })
+        for point in self
+            .points
+            .iter()
+            .filter(|point| matches!(point.point_type, PointType::Telemetry | PointType::Signal))
         {
-            match self.read_point(&point).await {
+            let invoke_id = next_invoke_id(&mut self.invoke_id);
+            match self.read_point(invoke_id, point).await {
                 Ok(value) => {
                     batch.add(DataPoint::new(point.point_id, point.point_type, value));
                     self.diagnostics.inc_read();
@@ -416,6 +410,11 @@ impl ChannelRuntime for BacnetChannel {
     fn set_log_config(&mut self, config: ChannelLogConfig) {
         self.log_context.set_config(config);
     }
+}
+
+fn next_invoke_id(last: &mut u8) -> u8 {
+    *last = last.wrapping_add(1);
+    *last
 }
 
 fn encode_bvlc(apdu: &[u8]) -> Result<Vec<u8>> {
