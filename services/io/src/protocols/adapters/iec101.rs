@@ -5,7 +5,7 @@
 //! double-point, step-position, bit-string, normalized, scaled, floating-point,
 //! and integrated-total ASDUs, with or without CP56Time2a timestamps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,19 +13,18 @@ use aether_core::PointType;
 use aether_domain::PointQuality;
 use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::timeout;
-use tokio_serial::{DataBits, Parity, SerialPortBuilderExt, SerialStream, StopBits};
 
-use crate::protocols::core::data::{DataBatch, DataPoint, Value};
+use super::serial_gateway::{self, Gateway, Transport, checksum};
+use crate::protocols::core::data::{DataBatch, DataPoint};
 use crate::protocols::core::diagnostics::AtomicDiagnostics;
 use crate::protocols::core::error::{GatewayError, Result};
 use crate::protocols::core::logging::{ChannelLogConfig, ChannelLogHandler, LogContext};
 use crate::protocols::core::metadata::{
     DriverMetadata, HasMetadata, ParameterMetadata, ParameterType,
 };
-use crate::protocols::core::point::TransformConfig;
+use crate::protocols::core::point::PointConfig;
 use crate::protocols::core::traits::{ConnectionState, Diagnostics, PointFailure, PollResult};
 use crate::protocols::runtime::ChannelRuntime;
 
@@ -37,26 +36,18 @@ const TYPE_GENERAL_INTERROGATION: u8 = 100;
 const CAUSE_ACTIVATION: u8 = 6;
 const CAUSE_ACTIVATION_CONFIRMATION: u8 = 7;
 const CAUSE_ACTIVATION_TERMINATION: u8 = 10;
-const DEFAULT_PORT: u16 = 2_404;
-const DEFAULT_BAUD_RATE: u32 = 9_600;
-const DEFAULT_TIMEOUT_MS: u64 = 3_000;
-const MAX_LINK_PAYLOAD: usize = 255;
 const MAX_INTERROGATION_FRAMES: usize = 256;
 
-fn default_port() -> u16 {
-    DEFAULT_PORT
+const fn default_port() -> u16 {
+    2_404
 }
 
-fn default_baud_rate() -> u32 {
-    DEFAULT_BAUD_RATE
+const fn default_baud_rate() -> u32 {
+    9_600
 }
 
-fn default_timeout_ms() -> u64 {
-    DEFAULT_TIMEOUT_MS
-}
-
-fn default_parity() -> String {
-    "even".to_owned()
+const fn default_timeout_ms() -> u64 {
+    3_000
 }
 
 fn default_link_address_size() -> u8 {
@@ -79,15 +70,13 @@ fn default_ioa_size() -> u8 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Iec101ParamsConfig {
-    #[serde(default)]
     pub(crate) host: Option<String>,
     #[serde(default = "default_port")]
     pub(crate) port: u16,
-    #[serde(default)]
     pub(crate) device: Option<String>,
     #[serde(default = "default_baud_rate")]
     pub(crate) baud_rate: u32,
-    #[serde(default = "default_parity")]
+    #[serde(default = "serial_gateway::default_parity")]
     pub(crate) parity: String,
     #[serde(default = "default_timeout_ms")]
     pub(crate) timeout_ms: u64,
@@ -104,63 +93,38 @@ pub(crate) struct Iec101ParamsConfig {
 }
 
 impl Iec101ParamsConfig {
+    fn gateway(&self) -> Gateway<'_> {
+        Gateway {
+            protocol: "IEC 101",
+            host: self.host.as_deref(),
+            port: self.port,
+            device: self.device.as_deref(),
+            baud_rate: self.baud_rate,
+            parity: &self.parity,
+            timeout_ms: self.timeout_ms,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
-        let host = self
-            .host
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-        let device = self
-            .device
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-        if host == device {
-            return Err(GatewayError::Config(
-                "IEC 101 requires exactly one nonblank host or serial device".to_owned(),
-            ));
-        }
-        if host && self.port == 0 {
-            return Err(GatewayError::Config(
-                "IEC 101 TCP port must be greater than zero".to_owned(),
-            ));
-        }
-        if self.baud_rate == 0 {
-            return Err(GatewayError::Config(
-                "IEC 101 baud_rate must be greater than zero".to_owned(),
-            ));
-        }
-        if !matches!(
-            self.parity.to_ascii_lowercase().as_str(),
-            "none" | "even" | "odd"
-        ) {
-            return Err(GatewayError::Config(
-                "IEC 101 parity must be none, even, or odd".to_owned(),
-            ));
-        }
-        if self.timeout_ms == 0 || self.timeout_ms > aether_config::io::MAX_CHANNEL_TIMING_MS {
-            return Err(GatewayError::Config(format!(
-                "IEC 101 timeout_ms must be between 1 and {}",
-                aether_config::io::MAX_CHANNEL_TIMING_MS
-            )));
-        }
-        if !(1..=2).contains(&self.link_address_size) {
-            return Err(GatewayError::Config(
-                "IEC 101 link_address_size must be 1 or 2".to_owned(),
-            ));
-        }
-        if self.link_address_size == 1 && self.link_address > u16::from(u8::MAX) {
-            return Err(GatewayError::Config(
-                "IEC 101 link_address exceeds configured one-byte field".to_owned(),
-            ));
-        }
-        if !(1..=2).contains(&self.common_address_size) {
-            return Err(GatewayError::Config(
-                "IEC 101 common_address_size must be 1 or 2".to_owned(),
-            ));
-        }
-        if self.common_address_size == 1 && self.common_address > u16::from(u8::MAX) {
-            return Err(GatewayError::Config(
-                "IEC 101 common_address exceeds configured one-byte field".to_owned(),
-            ));
+        self.gateway().validate()?;
+        for (name, width, address) in [
+            ("link_address", self.link_address_size, self.link_address),
+            (
+                "common_address",
+                self.common_address_size,
+                self.common_address,
+            ),
+        ] {
+            if !(1..=2).contains(&width) {
+                return Err(GatewayError::Config(format!(
+                    "IEC 101 {name}_size must be 1 or 2"
+                )));
+            }
+            if width == 1 && address > u16::from(u8::MAX) {
+                return Err(GatewayError::Config(format!(
+                    "IEC 101 {name} exceeds configured one-byte field"
+                )));
+            }
         }
         if !(1..=2).contains(&self.cause_size) {
             return Err(GatewayError::Config(
@@ -194,7 +158,7 @@ pub(crate) fn parse_point_mapping(
             "IEC 101 command mappings are not enabled by this polling adapter".to_owned(),
         ));
     }
-    let mapping: Iec101PointMapping = serde_json::from_value(mapping.clone())
+    let mapping = Iec101PointMapping::deserialize(mapping)
         .map_err(|error| GatewayError::Config(format!("invalid IEC 101 mapping: {error}")))?;
     if mapping.ioa > 0x00ff_ffff {
         return Err(GatewayError::Config(
@@ -210,43 +174,15 @@ pub(crate) fn parse_point_mapping(
     Ok(mapping)
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Iec101PointConfig {
-    pub(crate) point_id: u32,
-    pub(crate) point_type: PointType,
-    pub(crate) mapping: Iec101PointMapping,
-    pub(crate) scale: f64,
-    pub(crate) offset: f64,
-    pub(crate) reverse: bool,
-}
-
-enum Iec101Transport {
-    Tcp(TcpStream),
-    Serial(SerialStream),
-}
-
-impl Iec101Transport {
-    async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        match self {
-            Self::Tcp(stream) => write_all(stream, bytes).await,
-            Self::Serial(stream) => write_all(stream, bytes).await,
-        }
-    }
-
-    async fn read_frame(&mut self, duration: Duration, link_address_size: u8) -> Result<Vec<u8>> {
-        match self {
-            Self::Tcp(stream) => read_frame(stream, duration, link_address_size).await,
-            Self::Serial(stream) => read_frame(stream, duration, link_address_size).await,
-        }
-    }
-}
+type Iec101PointConfig = PointConfig<Iec101PointMapping>;
 
 /// IEC 101 general-interrogation polling channel.
 pub struct Iec101Channel {
     channel_id: u32,
     params: Iec101ParamsConfig,
     points: Vec<Iec101PointConfig>,
-    transport: Option<Iec101Transport>,
+    wildcard_ioas: BTreeSet<u32>,
+    transport: Option<Transport>,
     frame_count_bit: bool,
     state: ConnectionState,
     diagnostics: AtomicDiagnostics,
@@ -260,16 +196,20 @@ impl Iec101Channel {
         points: Vec<Iec101PointConfig>,
     ) -> Result<Self> {
         params.validate()?;
+        let max_ioa = match params.ioa_size {
+            1 => u32::from(u8::MAX),
+            2 => u32::from(u16::MAX),
+            _ => 0x00ff_ffff,
+        };
+        let mut wildcard_ioas = BTreeSet::new();
         for point in &points {
-            let max_ioa = match params.ioa_size {
-                1 => u32::from(u8::MAX),
-                2 => u32::from(u16::MAX),
-                _ => 0x00ff_ffff,
-            };
-            if point.mapping.ioa > max_ioa {
+            if point.address.type_id == 0 {
+                wildcard_ioas.insert(point.address.ioa);
+            }
+            if point.address.ioa > max_ioa {
                 return Err(GatewayError::Config(format!(
                     "IEC 101 point {} IOA exceeds configured field width",
-                    point.point_id
+                    point.id
                 )));
             }
         }
@@ -277,6 +217,7 @@ impl Iec101Channel {
             channel_id,
             params,
             points,
+            wildcard_ioas,
             transport: None,
             frame_count_bit: false,
             state: ConnectionState::Disconnected,
@@ -285,8 +226,8 @@ impl Iec101Channel {
         })
     }
 
-    async fn general_interrogation(&mut self) -> Result<(DataBatch, Vec<PointFailure>)> {
-        let asdu = encode_general_interrogation_asdu(&self.params)?;
+    async fn general_interrogation(&mut self) -> Result<PollResult> {
+        let asdu = encode_general_interrogation_asdu(&self.params);
         let control = 0x53 | if self.frame_count_bit { 0x20 } else { 0 };
         self.frame_count_bit = !self.frame_count_bit;
         let request = encode_variable_frame(
@@ -297,18 +238,11 @@ impl Iec101Channel {
         )?;
         let duration = Duration::from_millis(self.params.timeout_ms);
         let transport = self.transport.as_mut().ok_or(GatewayError::NotConnected)?;
-        timeout(duration, transport.write_all(&request))
-            .await
-            .map_err(|_| GatewayError::WriteTimeout)??;
-
-        let mappings = build_mapping_index(&self.points);
-        let mut values = BTreeMap::<(u32, u8), (f64, PointQuality)>::new();
+        serial_gateway::write_frame(transport, &request, duration).await?;
+        let mut values = BTreeMap::new();
         let mut confirmed = false;
-        let mut terminated = false;
         for _ in 0..MAX_INTERROGATION_FRAMES {
-            let frame = transport
-                .read_frame(duration, self.params.link_address_size)
-                .await?;
+            let frame = read_frame(transport, duration, self.params.link_address_size).await?;
             if frame == [SINGLE_ACK] || frame.first() == Some(&START_FIXED) {
                 continue;
             }
@@ -317,81 +251,78 @@ impl Iec101Channel {
                 self.params.link_address,
                 self.params.link_address_size,
             )?;
-            let header = parse_asdu_header(&asdu, &self.params)?;
-            if header.type_id == TYPE_GENERAL_INTERROGATION {
-                confirmed |= header.cause == CAUSE_ACTIVATION_CONFIRMATION;
-                if header.cause == CAUSE_ACTIVATION_TERMINATION {
-                    terminated = true;
-                    break;
-                }
-                continue;
-            }
-            if is_measurement_type(header.type_id) {
-                decode_measurement_asdu(&asdu, &self.params, &header, &mut values)?;
+            let header = parse_asdu_header(asdu, &self.params)?;
+            match (header.type_id, header.cause) {
+                (TYPE_GENERAL_INTERROGATION, CAUSE_ACTIVATION_CONFIRMATION) => confirmed = true,
+                (TYPE_GENERAL_INTERROGATION, CAUSE_ACTIVATION_TERMINATION) if confirmed => {
+                    return Ok(self.project_points(&values));
+                },
+                (TYPE_GENERAL_INTERROGATION, CAUSE_ACTIVATION_TERMINATION) => break,
+                (kind, _) if is_measurement_type(kind) => {
+                    decode_measurement_asdu(asdu, &self.params, &header, &mut values)?;
+                },
+                _ => {},
             }
         }
-        if !confirmed || !terminated {
-            return Err(GatewayError::InvalidResponse(
-                "IEC 101 general interrogation did not complete".to_owned(),
-            ));
-        }
-
-        Ok(project_points(&self.points, &mappings, &values))
+        Err(GatewayError::InvalidResponse(
+            "IEC 101 general interrogation did not complete".to_owned(),
+        ))
     }
-}
 
-/// Projects interrogated values onto configured points.
-fn project_points(
-    points: &[Iec101PointConfig],
-    mappings: &BTreeMap<(u32, u8), &Iec101PointConfig>,
-    values: &BTreeMap<(u32, u8), (f64, PointQuality)>,
-) -> (DataBatch, Vec<PointFailure>) {
-    let mut batch = DataBatch::with_capacity(points.len());
-    let mut failures = Vec::new();
-    for point in points {
-        let value = values
-            .get(&(point.mapping.ioa, point.mapping.type_id))
-            .or_else(|| {
-                mappings.get(&(point.mapping.ioa, 0)).and_then(|_| {
-                    values
-                        .iter()
-                        .find(|((ioa, _), _)| *ioa == point.mapping.ioa)
-                        .map(|(_, value)| value)
-                })
+    fn project_points(&self, values: &BTreeMap<(u32, u8), (f64, PointQuality)>) -> PollResult {
+        let mut data = DataBatch::with_capacity(self.points.len());
+        let mut failures = Vec::new();
+        for point in &self.points {
+            let Iec101PointMapping { ioa, type_id } = point.address;
+            // A wildcard applies to every mapping at this IOA. Prefer an exact
+            // match, then the lowest returned type at this address only.
+            let value = values.get(&(ioa, type_id)).or_else(|| {
+                self.wildcard_ioas.get(&ioa)?;
+                values
+                    .range((ioa, 0)..=(ioa, u8::MAX))
+                    .next()
+                    .map(|(_, v)| v)
             });
-        let Some(&(raw, quality)) = value else {
-            failures.push(PointFailure::new(
-                point.point_id,
-                "IEC 101 interrogation returned no mapped value",
-            ));
-            continue;
-        };
-        let value = if point.point_type == PointType::Signal {
-            Value::Bool(if point.reverse {
-                raw == 0.0
-            } else {
-                raw != 0.0
-            })
-        } else {
-            let transformed = TransformConfig::linear(point.scale, point.offset).apply(raw);
-            if !transformed.is_finite() {
+            let Some(&(raw, quality)) = value else {
                 failures.push(PointFailure::new(
-                    point.point_id,
+                    point.id,
+                    "IEC 101 interrogation returned no mapped value",
+                ));
+                continue;
+            };
+            let Some(value) = serial_gateway::transform(point, raw) else {
+                failures.push(PointFailure::new(
+                    point.id,
                     "IEC 101 transformed value is not finite",
                 ));
                 continue;
-            }
-            Value::Float(transformed)
-        };
-        let mut data_point = DataPoint::new(point.point_id, point.point_type, value);
-        data_point.quality = quality;
-        batch.add(data_point);
+            };
+            let mut data_point = DataPoint::new(point.id, point.point_type, value);
+            data_point.quality = quality;
+            data.add(data_point);
+        }
+        PollResult { data, failures }
     }
-    (batch, failures)
 }
 
 impl HasMetadata for Iec101Channel {
     fn metadata() -> DriverMetadata {
+        let mut parameters = serial_gateway::parameters(
+            default_port(),
+            default_baud_rate(),
+            default_timeout_ms(),
+            "Transparent serial gateway host; mutually exclusive with device",
+            "Transparent serial gateway port",
+            "Interrogation frame timeout in milliseconds",
+        );
+        parameters.extend([
+            integer_parameter("link_address", "Link address", 0, u64::from(u16::MAX)),
+            integer_parameter("link_address_size", "Link address size", 1, 2),
+            integer_parameter("common_address", "Common address", 0, u64::from(u16::MAX)),
+            integer_parameter("common_address_size", "Common address size", 1, 2),
+            integer_parameter("cause_size", "Cause size", 1, 2),
+            integer_parameter("ioa_size", "IOA size", 1, 3),
+        ]);
         DriverMetadata {
             name: "iec101",
             display_name: "IEC 60870-5-101",
@@ -399,9 +330,9 @@ impl HasMetadata for Iec101Channel {
             is_recommended: true,
             example_config: serde_json::json!({
                 "device": "/dev/ttyUSB0",
-                "baud_rate": DEFAULT_BAUD_RATE,
+                "baud_rate": default_baud_rate(),
                 "parity": "even",
-                "timeout_ms": DEFAULT_TIMEOUT_MS,
+                "timeout_ms": default_timeout_ms(),
                 "link_address": 1,
                 "link_address_size": 1,
                 "common_address": 1,
@@ -409,59 +340,7 @@ impl HasMetadata for Iec101Channel {
                 "cause_size": 2,
                 "ioa_size": 3
             }),
-            parameters: vec![
-                ParameterMetadata::optional(
-                    "host",
-                    "TCP host",
-                    "Transparent serial gateway host; mutually exclusive with device",
-                    ParameterType::String,
-                    serde_json::Value::Null,
-                ),
-                ParameterMetadata::optional(
-                    "port",
-                    "TCP port",
-                    "Transparent serial gateway port",
-                    ParameterType::Integer,
-                    serde_json::json!(DEFAULT_PORT),
-                )
-                .with_integer_range(1, u64::from(u16::MAX)),
-                ParameterMetadata::optional(
-                    "device",
-                    "Serial device",
-                    "Serial device path; mutually exclusive with host",
-                    ParameterType::String,
-                    serde_json::Value::Null,
-                ),
-                ParameterMetadata::optional(
-                    "baud_rate",
-                    "Baud rate",
-                    "Serial baud rate",
-                    ParameterType::Integer,
-                    serde_json::json!(DEFAULT_BAUD_RATE),
-                )
-                .with_integer_range(1, u64::from(u32::MAX)),
-                ParameterMetadata::optional(
-                    "parity",
-                    "Parity",
-                    "Serial parity: none, even, or odd",
-                    ParameterType::String,
-                    serde_json::json!("even"),
-                ),
-                ParameterMetadata::optional(
-                    "timeout_ms",
-                    "Timeout",
-                    "Interrogation frame timeout in milliseconds",
-                    ParameterType::Integer,
-                    serde_json::json!(DEFAULT_TIMEOUT_MS),
-                )
-                .with_integer_range(1, aether_config::io::MAX_CHANNEL_TIMING_MS),
-                integer_parameter("link_address", "Link address", 0, u64::from(u16::MAX)),
-                integer_parameter("link_address_size", "Link address size", 1, 2),
-                integer_parameter("common_address", "Common address", 0, u64::from(u16::MAX)),
-                integer_parameter("common_address_size", "Common address size", 1, 2),
-                integer_parameter("cause_size", "Cause size", 1, 2),
-                integer_parameter("ioa_size", "IOA size", 1, 3),
-            ],
+            parameters,
         }
     }
 }
@@ -485,33 +364,7 @@ fn integer_parameter(
 impl ChannelRuntime for Iec101Channel {
     async fn connect(&mut self) -> Result<()> {
         self.state = ConnectionState::Connecting;
-        let transport = if let Some(host) = self.params.host.as_deref() {
-            let stream = timeout(
-                Duration::from_millis(self.params.timeout_ms),
-                TcpStream::connect((host, self.params.port)),
-            )
-            .await
-            .map_err(|_| GatewayError::ConnectionTimeout(self.params.timeout_ms))?
-            .map_err(|error| GatewayError::Connection(error.to_string()))?;
-            Iec101Transport::Tcp(stream)
-        } else {
-            let device = self.params.device.as_deref().ok_or_else(|| {
-                GatewayError::Config("IEC 101 serial device is missing".to_owned())
-            })?;
-            let parity = match self.params.parity.to_ascii_lowercase().as_str() {
-                "none" => Parity::None,
-                "odd" => Parity::Odd,
-                _ => Parity::Even,
-            };
-            let serial = tokio_serial::new(device, self.params.baud_rate)
-                .data_bits(DataBits::Eight)
-                .parity(parity)
-                .stop_bits(StopBits::One)
-                .open_native_async()
-                .map_err(|error| GatewayError::Connection(error.to_string()))?;
-            Iec101Transport::Serial(serial)
-        };
-        self.transport = Some(transport);
+        self.transport = Some(self.params.gateway().connect().await?);
         self.state = ConnectionState::Connected;
         Ok(())
     }
@@ -524,29 +377,21 @@ impl ChannelRuntime for Iec101Channel {
 
     async fn poll_once(&mut self) -> PollResult {
         if self.transport.is_none() {
-            return PollResult::failed(
-                self.points
-                    .iter()
-                    .map(|point| PointFailure::new(point.point_id, "Not connected"))
-                    .collect(),
-            );
+            return serial_gateway::not_connected(&self.points);
         }
         match self.general_interrogation().await {
-            Ok((batch, failures)) => {
-                self.diagnostics.add_read(batch.len() as u64);
-                self.diagnostics.add_error(failures.len() as u64);
-                if failures.is_empty() {
-                    PollResult::success(batch)
-                } else {
-                    PollResult::partial(batch, failures)
-                }
+            Ok(poll) => {
+                self.diagnostics.add_read(poll.success_count() as u64);
+                self.diagnostics.add_error(poll.failure_count() as u64);
+                poll
             },
             Err(error) => {
-                self.diagnostics.record_error(error.to_string());
+                let message = error.to_string();
+                self.diagnostics.record_error(&message);
                 PollResult::failed(
                     self.points
                         .iter()
-                        .map(|point| PointFailure::with_error(point.point_id, error.to_string()))
+                        .map(|point| PointFailure::with_error(point.id, message.clone()))
                         .collect(),
                 )
             },
@@ -584,11 +429,6 @@ impl ChannelRuntime for Iec101Channel {
     }
 }
 
-async fn write_all(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
-    stream.write_all(bytes).await.map_err(GatewayError::Io)?;
-    stream.flush().await.map_err(GatewayError::Io)
-}
-
 async fn read_frame(
     stream: &mut (impl AsyncRead + Unpin),
     duration: Duration,
@@ -603,48 +443,32 @@ async fn read_frame_inner(
     stream: &mut (impl AsyncRead + Unpin),
     link_address_size: u8,
 ) -> Result<Vec<u8>> {
-    let mut start = [0_u8; 1];
-    stream
-        .read_exact(&mut start)
-        .await
-        .map_err(GatewayError::Io)?;
-    match start[0] {
+    match stream.read_u8().await? {
         SINGLE_ACK => Ok(vec![SINGLE_ACK]),
         START_FIXED => {
-            let mut rest = vec![0_u8; usize::from(link_address_size) + 3];
-            stream
-                .read_exact(&mut rest)
-                .await
-                .map_err(GatewayError::Io)?;
-            let mut frame = vec![START_FIXED];
-            frame.extend_from_slice(&rest);
+            let mut frame = vec![0; usize::from(link_address_size) + 4];
+            frame[0] = START_FIXED;
+            stream.read_exact(&mut frame[1..]).await?;
             Ok(frame)
         },
         START_VARIABLE => {
             let mut length_header = [0_u8; 3];
-            stream
-                .read_exact(&mut length_header)
-                .await
-                .map_err(GatewayError::Io)?;
+            stream.read_exact(&mut length_header).await?;
             if length_header[0] != length_header[1] || length_header[2] != START_VARIABLE {
                 return Err(GatewayError::InvalidResponse(
                     "invalid IEC 101 variable frame header".to_owned(),
                 ));
             }
             let length = usize::from(length_header[0]);
-            if length == 0 || length > MAX_LINK_PAYLOAD {
+            if length == 0 {
                 return Err(GatewayError::InvalidResponse(
                     "invalid IEC 101 variable frame length".to_owned(),
                 ));
             }
-            let mut rest = vec![0_u8; length + 2];
-            stream
-                .read_exact(&mut rest)
-                .await
-                .map_err(GatewayError::Io)?;
-            let mut frame = vec![START_VARIABLE];
-            frame.extend_from_slice(&length_header);
-            frame.extend_from_slice(&rest);
+            let mut frame = vec![0; length + 6];
+            frame[0] = START_VARIABLE;
+            frame[1..4].copy_from_slice(&length_header);
+            stream.read_exact(&mut frame[4..]).await?;
             Ok(frame)
         },
         value => Err(GatewayError::InvalidResponse(format!(
@@ -666,10 +490,7 @@ fn encode_variable_frame(
     let mut frame = vec![START_VARIABLE, length, length, START_VARIABLE, control];
     encode_le(link_address.into(), link_address_size, &mut frame);
     frame.extend_from_slice(asdu);
-    let checksum = frame[4..]
-        .iter()
-        .fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
-    frame.push(checksum);
+    frame.push(checksum(&frame[4..]));
     frame.push(FRAME_END);
     Ok(frame)
 }
@@ -678,7 +499,7 @@ fn decode_variable_frame(
     frame: &[u8],
     expected_link_address: u16,
     link_address_size: u8,
-) -> Result<Vec<u8>> {
+) -> Result<&[u8]> {
     if frame.len() < 8
         || frame[0] != START_VARIABLE
         || frame[1] != frame[2]
@@ -704,10 +525,7 @@ fn decode_variable_frame(
         ));
     }
     let checksum_index = frame.len() - 2;
-    let checksum = frame[4..checksum_index]
-        .iter()
-        .fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
-    if checksum != frame[checksum_index] {
+    if checksum(&frame[4..checksum_index]) != frame[checksum_index] {
         return Err(GatewayError::InvalidResponse(
             "IEC 101 checksum mismatch".to_owned(),
         ));
@@ -720,10 +538,10 @@ fn decode_variable_frame(
             "IEC 101 link address mismatch".to_owned(),
         ));
     }
-    Ok(frame[address_end..checksum_index].to_vec())
+    Ok(&frame[address_end..checksum_index])
 }
 
-fn encode_general_interrogation_asdu(params: &Iec101ParamsConfig) -> Result<Vec<u8>> {
+fn encode_general_interrogation_asdu(params: &Iec101ParamsConfig) -> Vec<u8> {
     let mut asdu = vec![TYPE_GENERAL_INTERROGATION, 1, CAUSE_ACTIVATION];
     if params.cause_size == 2 {
         asdu.push(0);
@@ -735,7 +553,7 @@ fn encode_general_interrogation_asdu(params: &Iec101ParamsConfig) -> Result<Vec<
     );
     encode_le(0, params.ioa_size, &mut asdu);
     asdu.push(20);
-    Ok(asdu)
+    asdu
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -748,14 +566,13 @@ struct AsduHeader {
 }
 
 fn parse_asdu_header(asdu: &[u8], params: &Iec101ParamsConfig) -> Result<AsduHeader> {
-    let header_length = 3 + usize::from(params.cause_size - 1 + params.common_address_size);
-    if asdu.len() < header_length {
+    let common_start = 2 + usize::from(params.cause_size);
+    let common_end = common_start + usize::from(params.common_address_size);
+    if asdu.len() < common_end {
         return Err(GatewayError::InvalidResponse(
             "truncated IEC 101 ASDU header".to_owned(),
         ));
     }
-    let common_start = 2 + usize::from(params.cause_size);
-    let common_end = common_start + usize::from(params.common_address_size);
     if decode_le(&asdu[common_start..common_end]) != u32::from(params.common_address) {
         return Err(GatewayError::InvalidResponse(
             "IEC 101 common address mismatch".to_owned(),
@@ -827,38 +644,37 @@ fn is_measurement_type(type_id: u8) -> bool {
 }
 
 fn decode_measurement(type_id: u8, value: &[u8]) -> Result<(f64, PointQuality)> {
-    let base_type = match type_id {
-        30 => 1,
-        31 => 3,
-        32 => 5,
-        33 => 7,
-        34 => 9,
-        35 => 11,
-        36 => 13,
-        37 => 15,
-        value => value,
-    };
-    // Every type below carries a QDS descriptor except the integrated total,
-    // whose trailing byte is BCR sequence notation: bits 0..=4 are a sequence
-    // number that advances with every counter interrogation, and only CY
-    // (0x20) and CA (0x40) describe the reading. Masking it with the QDS
-    // 0x70 reads sequence-number bit 4 as a quality bit, which marks every
-    // counter whose sequence reached 16 as Uncertain — half of all readings.
-    let (quality_index, uncertain_mask) = match base_type {
-        1 | 3 => (0, 0x70),
-        5 => (1, 0x70),
-        7 | 13 => (4, 0x70),
-        15 => (4, 0x60),
-        9 | 11 => (2, 0x70),
+    // CP56Time2a variants append seven bytes after the same value and quality.
+    let (numeric, quality_byte) = match (type_id, value) {
+        (1 | 30, &[v, ..]) => (f64::from(v & 1), v),
+        (3 | 31, &[v, ..]) => (f64::from(v & 3), v),
+        (5 | 32, &[v, q, ..]) => {
+            let raw = v & 0x7f;
+            let signed = if raw & 0x40 == 0 { raw } else { raw | 0x80 };
+            (f64::from(i8::from_ne_bytes([signed])), q)
+        },
+        (7 | 33, &[a, b, c, d, q, ..]) => (f64::from(u32::from_le_bytes([a, b, c, d])), q),
+        (9 | 34, &[a, b, q, ..]) => (f64::from(i16::from_le_bytes([a, b])) / 32_768.0, q),
+        (11 | 35, &[a, b, q, ..]) => (f64::from(i16::from_le_bytes([a, b])), q),
+        (13 | 36, &[a, b, c, d, q, ..]) => (f64::from(f32::from_le_bytes([a, b, c, d])), q),
+        (15 | 37, &[a, b, c, d, q, ..]) => (f64::from(i32::from_le_bytes([a, b, c, d])), q),
+        _ if is_measurement_type(type_id) => {
+            return Err(GatewayError::InvalidResponse(
+                "truncated IEC 101 quality descriptor".to_owned(),
+            ));
+        },
         _ => {
             return Err(GatewayError::Unsupported(format!(
                 "unsupported IEC 101 measurement type {type_id}"
             )));
         },
     };
-    let quality_byte = *value.get(quality_index).ok_or_else(|| {
-        GatewayError::InvalidResponse("truncated IEC 101 quality descriptor".to_owned())
-    })?;
+    // Integrated totals use BCR: bit 4 belongs to the sequence number, not quality.
+    let uncertain_mask = if matches!(type_id, 15 | 37) {
+        0x60
+    } else {
+        0x70
+    };
     let quality = if quality_byte & 0x80 != 0 {
         PointQuality::Bad
     } else if quality_byte & uncertain_mask != 0 {
@@ -866,34 +682,12 @@ fn decode_measurement(type_id: u8, value: &[u8]) -> Result<(f64, PointQuality)> 
     } else {
         PointQuality::Good
     };
-    let numeric = match base_type {
-        1 => f64::from(value[0] & 0x01),
-        3 => f64::from(value[0] & 0x03),
-        5 => {
-            let raw = value[0] & 0x7f;
-            let signed = if raw & 0x40 == 0 { raw } else { raw | 0x80 };
-            f64::from(i8::from_ne_bytes([signed]))
-        },
-        7 => f64::from(u32::from_le_bytes([value[0], value[1], value[2], value[3]])),
-        9 => f64::from(i16::from_le_bytes([value[0], value[1]])) / 32_768.0,
-        11 => f64::from(i16::from_le_bytes([value[0], value[1]])),
-        13 => f64::from(f32::from_le_bytes([value[0], value[1], value[2], value[3]])),
-        15 => f64::from(i32::from_le_bytes([value[0], value[1], value[2], value[3]])),
-        _ => unreachable!(),
-    };
     if !numeric.is_finite() {
         return Err(GatewayError::DataConversion(
             "IEC 101 measurement is not finite".to_owned(),
         ));
     }
     Ok((numeric, quality))
-}
-
-fn build_mapping_index(points: &[Iec101PointConfig]) -> BTreeMap<(u32, u8), &Iec101PointConfig> {
-    points
-        .iter()
-        .map(|point| ((point.mapping.ioa, point.mapping.type_id), point))
-        .collect()
 }
 
 fn encode_le(value: u32, width: u8, output: &mut Vec<u8>) {
@@ -907,150 +701,4 @@ fn decode_le(bytes: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_integrated_total_reads_quality_from_bcr_notation_not_a_qds() {
-        // M_IT_NA_1 ends in BCR sequence notation, not a QDS: bits 0..=4 hold
-        // a sequence number that advances with every counter interrogation.
-        // Masking it as a QDS read sequence bit 4 as a quality bit, so every
-        // counter whose sequence reached 16 came back Uncertain -- half of
-        // every meter's readings, alternating in 16-interrogation blocks.
-        for sequence in 0..32_u8 {
-            let (numeric, quality) =
-                decode_measurement(15, &[0x39, 0x30, 0, 0, sequence]).expect("counter");
-            assert_eq!(numeric, 12_345.0, "sequence {sequence}");
-            assert_eq!(quality, PointQuality::Good, "sequence {sequence}");
-        }
-
-        // Carry, counter-adjusted and invalid still speak for the reading.
-        for (flag, expected) in [
-            (0x20, PointQuality::Uncertain),
-            (0x40, PointQuality::Uncertain),
-            (0x80, PointQuality::Bad),
-        ] {
-            let (_, quality) = decode_measurement(15, &[0, 0, 0, 0, flag]).expect("counter");
-            assert_eq!(quality, expected, "flag {flag:#x}");
-        }
-    }
-
-    #[test]
-    fn a_short_float_still_reads_every_qds_quality_bit() {
-        // The BCR carve-out must not loosen the descriptor every other type
-        // carries: blocked (0x10) is a QDS bit and still means Uncertain.
-        for flag in [0x10, 0x20, 0x40] {
-            let (_, quality) = decode_measurement(13, &[0, 0, 0, 0, flag]).expect("float");
-            assert_eq!(quality, PointQuality::Uncertain, "QDS flag {flag:#x}");
-        }
-    }
-
-    #[test]
-    fn point_projection_matches_the_shared_transform() {
-        // Every adapter has to agree with TransformConfig bit for bit; a fused
-        // multiply-add rounds once where the shared transform rounds twice, so
-        // the same point read through two adapters would not compare equal.
-        let (raw, scale, offset) = (0.1_f64, 0.1_f64, -0.01_f64);
-        assert_ne!(
-            raw.mul_add(scale, offset),
-            TransformConfig::linear(scale, offset).apply(raw),
-            "pick constants that actually distinguish the two formulas"
-        );
-        let points = vec![Iec101PointConfig {
-            point_id: 4,
-            point_type: PointType::Telemetry,
-            mapping: Iec101PointMapping {
-                ioa: 100,
-                type_id: 13,
-            },
-            scale,
-            offset,
-            reverse: false,
-        }];
-        let values = BTreeMap::from([((100, 13), (raw, PointQuality::Good))]);
-
-        let (batch, failures) = project_points(&points, &build_mapping_index(&points), &values);
-
-        assert!(failures.is_empty());
-        assert_eq!(
-            batch.iter().next().expect("point").value,
-            Value::Float(TransformConfig::linear(scale, offset).apply(raw))
-        );
-    }
-
-    fn params() -> Iec101ParamsConfig {
-        Iec101ParamsConfig {
-            host: Some("127.0.0.1".to_owned()),
-            port: DEFAULT_PORT,
-            device: None,
-            baud_rate: DEFAULT_BAUD_RATE,
-            parity: "even".to_owned(),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
-            link_address: 1,
-            link_address_size: 1,
-            common_address: 1,
-            common_address_size: 2,
-            cause_size: 2,
-            ioa_size: 3,
-        }
-    }
-
-    #[test]
-    fn general_interrogation_is_wrapped_in_ft12_variable_frame() {
-        let params = params();
-        let asdu = encode_general_interrogation_asdu(&params).expect("ASDU");
-        assert_eq!(asdu, [100, 1, 6, 0, 1, 0, 0, 0, 0, 20]);
-        let frame = encode_variable_frame(0x53, 1, 1, &asdu).expect("frame");
-        assert_eq!(frame[0..5], [0x68, 12, 12, 0x68, 0x53]);
-        assert_eq!(decode_variable_frame(&frame, 1, 1).expect("ASDU"), asdu);
-    }
-
-    #[test]
-    fn variable_frame_shorter_than_its_link_address_is_rejected() {
-        // length=2 is a legal eight-byte frame, but with a two-byte link
-        // address the ASDU slice below becomes frame[7..6]. Before the guard
-        // this panicked the channel task, so a garbled serial line or a hostile
-        // transparent-TCP gateway took the channel down instead of dropping one
-        // frame. The checksum covers frame[4..6], matching the decoder.
-        let frame = vec![0x68, 2, 2, 0x68, 0x53, 0x01, 0x54, FRAME_END];
-        let error = decode_variable_frame(&frame, 1, 2).expect_err("must reject");
-        assert!(matches!(error, GatewayError::InvalidResponse(_)));
-    }
-
-    #[test]
-    fn sequential_scaled_values_decode_by_consecutive_ioa() {
-        let params = params();
-        let asdu = [
-            11, 0x82, 20, 0, 1, 0, 5, 0, 0, 0x34, 0x12, 0, 0xfe, 0xff, 0x80,
-        ];
-        let header = parse_asdu_header(&asdu, &params).expect("header");
-        let mut values = BTreeMap::new();
-        decode_measurement_asdu(&asdu, &params, &header, &mut values).expect("measurements");
-        assert_eq!(values[&(5, 11)], (4660.0, PointQuality::Good));
-        assert_eq!(values[&(6, 11)], (-2.0, PointQuality::Bad));
-    }
-
-    #[test]
-    fn timestamped_float_ignores_time_but_preserves_quality() {
-        let mut value = vec![0, 0, 0x48, 0x41, 0x20];
-        value.extend_from_slice(&[0; 7]);
-        assert_eq!(
-            decode_measurement(36, &value).expect("measurement"),
-            (12.5, PointQuality::Uncertain)
-        );
-    }
-
-    #[test]
-    fn mapping_rejects_commands_and_unknown_type_ids() {
-        let valid = serde_json::json!({"ioa": 100, "type_id": 13});
-        assert!(parse_point_mapping(&valid, PointType::Telemetry).is_ok());
-        assert!(parse_point_mapping(&valid, PointType::Control).is_err());
-        assert!(
-            parse_point_mapping(
-                &serde_json::json!({"ioa": 100, "type_id": 99}),
-                PointType::Telemetry
-            )
-            .is_err()
-        );
-    }
-}
+mod tests;

@@ -168,6 +168,26 @@ impl SqliteLiveTopologySnapshot {
         let (points, health) = self.shm.into_manifests();
         (points, health, self.measurement_routes, self.action_routes)
     }
+
+    /// Moves the measurement index into a read-only consumer. Only physical
+    /// action addresses are needed for reads. Command execution uses `into_parts`
+    /// to retain its validated limits.
+    #[must_use]
+    pub fn into_read_parts(
+        self,
+    ) -> (
+        ChannelPointManifest,
+        ChannelHealthManifest,
+        LogicalPointRoutes,
+        LogicalPointRoutes,
+    ) {
+        let (points, health, measurements, commands) = self.into_parts();
+        let actions = commands
+            .into_iter()
+            .map(|(key, route)| (key, route.physical_target()))
+            .collect();
+        (points, health, measurements, actions)
+    }
 }
 
 impl SqliteShmTopologySnapshot {
@@ -583,22 +603,12 @@ pub fn open_read_topology(
     };
     let point_config = client_config(point_path, point_manifest.layout_hash());
     let health_config = client_config(health_path, health_manifest.layout_hash());
-    let generation = if validate_physical {
-        ShmReadTopologyGeneration::open(
-            point_config,
-            health_config,
-            point_manifest,
-            health_manifest,
-        )?
+    let open = if validate_physical {
+        ShmReadTopologyGeneration::open
     } else {
-        ShmReadTopologyGeneration::new_lazy(
-            point_config,
-            health_config,
-            point_manifest,
-            health_manifest,
-        )?
+        ShmReadTopologyGeneration::new_lazy
     };
-    Ok(Arc::new(generation))
+    open(point_config, health_config, point_manifest, health_manifest).map(Arc::new)
 }
 
 /// Reports whether an open read topology still matches a snapshot's physical

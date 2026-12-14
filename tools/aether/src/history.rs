@@ -3,9 +3,9 @@
 //! Provides read-only access to history: latest values, range queries,
 //! channel metadata, and storage metrics.
 
+use crate::output::{print_value, send_checked_json};
 use anyhow::Result;
 use clap::Subcommand;
-use reqwest::Client;
 use serde_json::Value;
 
 #[derive(Subcommand)]
@@ -132,20 +132,12 @@ pub async fn handle_command(cmd: HistoryCommands, base_url: &str, json: bool) ->
 
         HistoryCommands::Metrics => {
             let data = client.get_metrics().await?;
-            if json {
-                crate::output::print_success(&data);
-            } else {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            }
+            print_value(&data, json);
         },
 
         HistoryCommands::Health => {
             let data = client.health().await?;
-            if json {
-                crate::output::print_success(&data);
-            } else {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            }
+            print_value(&data, json);
         },
 
         HistoryCommands::Batch {
@@ -330,44 +322,9 @@ fn print_batch_result(data: &Value) {
     }
 }
 
-pub(crate) struct HistoryClient {
-    client: Client,
-    base_url: String,
-    access_token: Option<String>,
-}
+crate::transport_security::service_client!(HistoryClient);
 
 impl HistoryClient {
-    pub(crate) fn new(base_url: &str) -> Result<Self> {
-        Ok(Self {
-            client: crate::gateway_client::client(base_url)?,
-            base_url: base_url.to_string(),
-            access_token: std::env::var("AETHER_ACCESS_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty() && value.trim() == value),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_access_token(base_url: &str, access_token: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.to_string(),
-            access_token: Some(access_token.to_string()),
-        })
-    }
-
-    /// Attaches the session Bearer token when one is present. Requests without
-    /// a token go out unauthenticated and let the gateway respond 401.
-    fn apply_auth(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
-        match &self.access_token {
-            Some(token) => {
-                crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-                Ok(request.bearer_auth(token))
-            },
-            None => Ok(request),
-        }
-    }
-
     pub(crate) async fn get_latest(&self, series_key: &str, point_id: &str) -> Result<Value> {
         let request = self
             .client
@@ -400,23 +357,12 @@ impl HistoryClient {
         page: i64,
         size: i64,
     ) -> Result<Value> {
-        let mut params = vec![
-            ("series_key".to_string(), series_key.to_string()),
-            ("point_id".to_string(), point_id.to_string()),
-            ("page".to_string(), page.to_string()),
-            ("page_size".to_string(), size.to_string()),
-        ];
-        if let Some(f) = from {
-            params.push(("start_time".to_string(), f.to_string()));
-        }
-        if let Some(t) = to {
-            params.push(("end_time".to_string(), t.to_string()));
-        }
-
         let request = self
             .client
             .get(format!("{}/data/query", self.base_url))
-            .query(&params);
+            .query(&[("series_key", series_key), ("point_id", point_id)])
+            .query(&[("page", page), ("page_size", size)])
+            .query(&[("start_time", from), ("end_time", to)]);
         let resp = self.apply_auth(request)?.send().await?;
 
         if resp.status().is_success() {
@@ -445,27 +391,12 @@ impl HistoryClient {
 
     async fn get_metrics(&self) -> Result<Value> {
         let request = self.client.get(format!("{}/metrics", self.base_url));
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(anyhow::anyhow!("Failed to get metrics: {}", resp.status()))
-        }
+        send_checked_json(self.apply_auth(request)?, "Failed to get metrics").await
     }
 
     async fn health(&self) -> Result<Value> {
         let request = self.client.get(format!("{}/health", self.base_url));
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "history health check failed: {}",
-                resp.status()
-            ))
-        }
+        send_checked_json(self.apply_auth(request)?, "history health check failed").await
     }
 
     async fn batch_query(
@@ -512,20 +443,11 @@ impl HistoryClient {
 #[cfg(test)]
 mod tests {
     use super::HistoryClient;
-    use reqwest::Client;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn unauthenticated_client(base_url: &str) -> HistoryClient {
-        HistoryClient {
-            client: Client::new(),
-            base_url: base_url.to_string(),
-            access_token: None,
-        }
-    }
-
     #[tokio::test]
-    async fn get_latest_queries_gateway_relative_path() {
+    async fn get_latest_queries_gateway_relative_path() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/data/latest"))
@@ -538,14 +460,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = unauthenticated_client(&server.uri());
-        let v = client.get_latest("inst:9:M", "101").await.unwrap();
+        let client = HistoryClient::from_token(&server.uri(), None)?;
+        let v = client.get_latest("inst:9:M", "101").await?;
 
         assert_eq!(v["data"]["value"], 21.5);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn query_range_queries_gateway_relative_path() {
+    async fn query_range_queries_gateway_relative_path() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/data/query"))
@@ -561,15 +484,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = unauthenticated_client(&server.uri());
+        let client = HistoryClient::from_token(&server.uri(), None)?;
         client
             .query_range("inst:9:M", "101", None, None, 1, 100)
-            .await
-            .unwrap();
+            .await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn batch_query_posts_gateway_relative_path() {
+    async fn batch_query_posts_gateway_relative_path() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/data/batch-query"))
@@ -587,7 +510,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = unauthenticated_client(&server.uri());
+        let client = HistoryClient::from_token(&server.uri(), None)?;
         client
             .batch_query(
                 &[("inst:9:M".to_string(), "101".to_string())],
@@ -595,12 +518,12 @@ mod tests {
                 Some("2026-05-02T00:00:00Z"),
                 500,
             )
-            .await
-            .unwrap();
+            .await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn health_gets_gateway_relative_path() {
+    async fn health_gets_gateway_relative_path() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/health"))
@@ -611,14 +534,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = unauthenticated_client(&server.uri());
-        let v = client.health().await.unwrap();
+        let client = HistoryClient::from_token(&server.uri(), None)?;
+        let v = client.health().await?;
 
         assert_eq!(v["status"], "ok");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reads_attach_bearer_token_when_present() {
+    async fn reads_attach_bearer_token_when_present() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/channels"))
@@ -630,13 +554,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client =
-            HistoryClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client.list_channels().await.unwrap();
+        let client = HistoryClient::with_access_token(&server.uri(), "signed-access-token")?;
+        client.list_channels().await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reads_without_token_carry_no_authorization_header() {
+    async fn reads_without_token_carry_no_authorization_header() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/metrics"))
@@ -648,7 +572,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = unauthenticated_client(&server.uri());
-        client.get_metrics().await.unwrap();
+        let client = HistoryClient::from_token(&server.uri(), None)?;
+        client.get_metrics().await?;
+        Ok(())
     }
 }

@@ -2,9 +2,11 @@
 //!
 //! Provides functionality to manage business rules via HTTP API
 
+use crate::output::{confirm_delete, print_labeled, send_checked, send_checked_json};
+use crate::transport_security::{confirmed_request, require_access_token};
 use anyhow::Result;
 use clap::Subcommand;
-use reqwest::Client;
+use reqwest::RequestBuilder;
 use serde_json::Value;
 
 #[derive(Subcommand)]
@@ -115,67 +117,36 @@ pub async fn handle_command(cmd: RuleCommands, base_url: &str, json: bool) -> Re
 
     match cmd {
         RuleCommands::List { enabled } => {
-            let rules = client.list_rules().await?;
-
-            let rules = if enabled {
-                if let serde_json::Value::Array(arr) = rules {
-                    let filtered = arr
-                        .into_iter()
-                        .filter(|r| r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
-                        .collect::<Vec<_>>();
-                    serde_json::Value::from(filtered)
-                } else {
-                    rules
-                }
-            } else {
-                rules
-            };
-
-            if json {
-                crate::output::print_success(&rules);
-            } else {
-                println!("Rules: {}", serde_json::to_string_pretty(&rules)?);
+            let mut rules = client.list_rules().await?;
+            if enabled && let Some(items) = rules.as_array_mut() {
+                items.retain(|rule| rule["enabled"] == true);
             }
+            print_labeled("Rules", &rules, json)?;
         },
         RuleCommands::Get { rule_id } => {
             let rule = client.get_rule(rule_id).await?;
-            if json {
-                crate::output::print_success(&rule);
-            } else {
-                println!(
-                    "Rule '{}': {}",
-                    rule_id,
-                    serde_json::to_string_pretty(&rule)?
-                );
-            }
+            print_labeled(format_args!("Rule '{rule_id}'"), &rule, json)?;
         },
-        RuleCommands::Enable { rule_id, confirmed } => {
-            client.enable_rule(rule_id, confirmed).await?;
+        RuleCommands::Enable { rule_id, confirmed }
+        | RuleCommands::Disable { rule_id, confirmed } => {
+            let enabled = matches!(cmd, RuleCommands::Enable { .. });
+            client.set_rule_enabled(rule_id, enabled, confirmed).await?;
             if json {
                 crate::output::print_ok();
             } else {
-                println!("Rule '{}' enabled", rule_id);
-            }
-        },
-        RuleCommands::Disable { rule_id, confirmed } => {
-            client.disable_rule(rule_id, confirmed).await?;
-            if json {
-                crate::output::print_ok();
-            } else {
-                println!("Rule '{}' disabled", rule_id);
+                let state = if enabled { "enabled" } else { "disabled" };
+                println!("Rule '{rule_id}' {state}");
             }
         },
         RuleCommands::Execute { rule_id, confirmed } => {
             let result = client.execute_rule(rule_id, confirmed).await?;
-            if json {
-                crate::output::print_success(&result);
-            } else {
-                println!(
-                    "Rule '{}' evaluated; selected commands were accepted or rejected by the local command plane: {}",
-                    rule_id,
-                    serde_json::to_string_pretty(&result)?
-                );
-            }
+            print_labeled(
+                format_args!(
+                    "Rule '{rule_id}' evaluated; selected commands were accepted or rejected by the local command plane"
+                ),
+                &result,
+                json,
+            )?;
         },
         RuleCommands::Create {
             name,
@@ -185,11 +156,7 @@ pub async fn handle_command(cmd: RuleCommands, base_url: &str, json: bool) -> Re
             let result = client
                 .create_rule(&name, description.as_deref(), confirmed)
                 .await?;
-            if json {
-                crate::output::print_success(&result);
-            } else {
-                println!("Rule created: {}", serde_json::to_string_pretty(&result)?);
-            }
+            print_labeled("Rule created", &result, json)?;
         },
         RuleCommands::Update {
             rule_id,
@@ -249,14 +216,8 @@ pub async fn handle_command(cmd: RuleCommands, base_url: &str, json: bool) -> Re
             force,
             confirmed,
         } => {
-            if !force && !json {
-                println!("Delete rule {}? [y/N]", rule_id);
-                let mut input = String::new();
-                std::io::stdin().read_line(&mut input)?;
-                if !input.trim().eq_ignore_ascii_case("y") {
-                    println!("Cancelled");
-                    return Ok(());
-                }
+            if !force && !json && !confirm_delete(format_args!("rule {rule_id}"))? {
+                return Ok(());
             }
             client.delete_rule(rule_id, confirmed).await?;
             if json {
@@ -271,42 +232,9 @@ pub async fn handle_command(cmd: RuleCommands, base_url: &str, json: bool) -> Re
 }
 
 // HTTP client for rule management
-pub(crate) struct RuleClient {
-    client: Client,
-    base_url: String,
-    access_token: Option<String>,
-}
+crate::transport_security::service_client!(RuleClient);
 
 impl RuleClient {
-    pub(crate) fn new(base_url: &str) -> Result<Self> {
-        Ok(Self {
-            client: crate::gateway_client::client(base_url)?,
-            base_url: base_url.to_string(),
-            access_token: std::env::var("AETHER_ACCESS_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty() && value.trim() == value),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_access_token(base_url: &str, access_token: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.to_string(),
-            access_token: Some(access_token.to_string()),
-        })
-    }
-
-    fn apply_auth(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
-        match &self.access_token {
-            Some(token) => {
-                crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-                Ok(request.bearer_auth(token))
-            },
-            None => Ok(request),
-        }
-    }
-
     pub(crate) async fn list_rules(&self) -> Result<Value> {
         let request = self.client.get(format!("{}/api/rules", self.base_url));
         let response = self.apply_auth(request)?.send().await?;
@@ -325,204 +253,116 @@ impl RuleClient {
         let request = self
             .client
             .get(format!("{}/api/rules/{}", self.base_url, rule_id));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!("Failed to get rule: {}", response.status()))
-        }
+        send_checked_json(self.apply_auth(request)?, "Failed to get rule").await
     }
 
-    pub(crate) async fn enable_rule(&self, rule_id: i64, confirmed: bool) -> Result<Value> {
-        self.require_rule_management_auth(confirmed)?;
-        let expected_revision = self.current_rules_revision().await?;
+    pub(crate) async fn set_rule_enabled(
+        &self,
+        id: i64,
+        enabled: bool,
+        confirmed: bool,
+    ) -> Result<Value> {
+        let action = if enabled { "enable" } else { "disable" };
         let request = self
             .client
-            .post(format!("{}/api/rules/{}/enable", self.base_url, rule_id))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
-            .json(&serde_json::json!({
-                "confirmed": true,
-                "expected_revision": expected_revision
-            }));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to enable rule: {}",
-                response.status()
-            ))
-        }
+            .post(format!("{}/api/rules/{id}/{action}", self.base_url));
+        self.edit_rule(
+            request,
+            serde_json::json!({}),
+            confirmed,
+            &format!("Failed to {action} rule"),
+        )
+        .await
     }
 
-    pub(crate) async fn disable_rule(&self, rule_id: i64, confirmed: bool) -> Result<Value> {
-        self.require_rule_management_auth(confirmed)?;
-        let expected_revision = self.current_rules_revision().await?;
-        let request = self
-            .client
-            .post(format!("{}/api/rules/{}/disable", self.base_url, rule_id))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
-            .json(&serde_json::json!({
-                "confirmed": true,
-                "expected_revision": expected_revision
-            }));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to disable rule: {}",
-                response.status()
-            ))
-        }
-    }
-
-    #[allow(clippy::disallowed_methods)] // json! macro internally uses unwrap (safe for known valid JSON)
     pub(crate) async fn execute_rule(&self, rule_id: i64, confirmed: bool) -> Result<Value> {
-        self.require_rule_execution_auth(confirmed)?;
+        let token = self.require_rule_execution_auth(confirmed)?;
         let request = self
             .client
-            .post(format!("{}/api/rules/{}/execute", self.base_url, rule_id))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
+            .post(format!("{}/api/rules/{rule_id}/execute", self.base_url))
+            .bearer_auth(token)
             .json(&serde_json::json!({ "confirmed": confirmed }));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to execute rule: {}",
-                response.status()
-            ))
-        }
+        send_checked_json(confirmed_request(request), "Failed to execute rule").await
     }
 
-    #[allow(clippy::disallowed_methods)]
     pub(crate) async fn create_rule(
         &self,
         name: &str,
         description: Option<&str>,
         confirmed: bool,
     ) -> Result<Value> {
-        self.require_rule_management_auth(confirmed)?;
-        let expected_revision = self.current_rules_revision().await?;
-        let mut body = serde_json::Map::new();
-        body.insert("name".into(), Value::String(name.to_string()));
-        body.insert("confirmed".into(), Value::Bool(true));
-        body.insert("expected_revision".into(), Value::from(expected_revision));
-        if let Some(d) = description {
-            body.insert("description".into(), Value::String(d.to_string()));
+        let mut body = serde_json::json!({ "name": name });
+        if let Some(description) = description {
+            body["description"] = Value::from(description);
         }
-        let request = self
-            .client
-            .post(format!("{}/api/rules", self.base_url))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
-            .json(&Value::Object(body));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to create rule: {}",
-                response.status()
-            ))
-        }
+        let request = self.client.post(format!("{}/api/rules", self.base_url));
+        self.edit_rule(request, body, confirmed, "Failed to create rule")
+            .await
     }
 
-    pub(crate) async fn update_rule(
+    pub(crate) async fn update_rule(&self, id: i64, body: Value, confirmed: bool) -> Result<Value> {
+        let request = self.client.put(format!("{}/api/rules/{id}", self.base_url));
+        self.edit_rule(
+            request,
+            body,
+            confirmed,
+            &format!("Failed to update rule {id}"),
+        )
+        .await
+    }
+
+    pub(crate) async fn delete_rule(&self, id: i64, confirmed: bool) -> Result<Value> {
+        let request = self
+            .client
+            .delete(format!("{}/api/rules/{id}", self.base_url));
+        self.edit_rule(
+            request,
+            serde_json::json!({}),
+            confirmed,
+            &format!("Failed to delete rule {id}"),
+        )
+        .await
+    }
+
+    // Only edits need a revision. Validate consent before even querying it.
+    async fn edit_rule(
         &self,
-        rule_id: i64,
+        request: RequestBuilder,
         mut body: Value,
         confirmed: bool,
+        context: &str,
     ) -> Result<Value> {
-        self.require_rule_management_auth(confirmed)?;
-        let expected_revision = self.current_rules_revision().await?;
+        let token = self.require_rule_management_auth(confirmed)?;
+        let revision = self.current_rules_revision().await?;
         let fields = body
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("rule update body must be a JSON object"))?;
-        fields.insert("confirmed".to_string(), Value::Bool(true));
-        fields.insert(
-            "expected_revision".to_string(),
-            Value::from(expected_revision),
-        );
-        let request = self
-            .client
-            .put(format!("{}/api/rules/{}", self.base_url, rule_id))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
-            .json(&body);
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to update rule {}: {}",
-                rule_id,
-                response.status()
-            ))
-        }
+        fields.insert("confirmed".into(), Value::Bool(true));
+        fields.insert("expected_revision".into(), Value::from(revision));
+        let request = confirmed_request(request.bearer_auth(token)).json(&body);
+        send_checked_json(request, context).await
     }
 
-    pub(crate) async fn delete_rule(&self, rule_id: i64, confirmed: bool) -> Result<Value> {
-        self.require_rule_management_auth(confirmed)?;
-        let expected_revision = self.current_rules_revision().await?;
-        let request = self
-            .client
-            .delete(format!("{}/api/rules/{}", self.base_url, rule_id))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
-            .json(&serde_json::json!({
-                "confirmed": true,
-                "expected_revision": expected_revision
-            }));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to delete rule {}: {}",
-                rule_id,
-                response.status()
-            ))
-        }
-    }
-
-    fn require_rule_management_auth(&self, confirmed: bool) -> Result<()> {
+    fn require_rule_management_auth(&self, confirmed: bool) -> Result<&str> {
         if !confirmed {
-            return Err(anyhow::anyhow!(
-                "rule management requires explicit --confirmed"
-            ));
+            anyhow::bail!("rule management requires explicit --confirmed");
         }
-        crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-        if self.access_token.is_none() {
-            return Err(anyhow::anyhow!(
-                "rule management requires AETHER_ACCESS_TOKEN from an authenticated Admin or Engineer session"
-            ));
-        }
-        Ok(())
+        require_access_token(
+            &self.base_url,
+            self.access_token.as_deref(),
+            "rule management",
+        )
     }
 
     async fn current_rules_revision(&self) -> Result<u64> {
         let request = self
             .client
             .get(format!("{}/api/rules?page=1&page_size=1", self.base_url));
-        let response = self.apply_auth(request)?.send().await?;
-        if !response.status().is_success() {
-            return Err(anyhow::anyhow!(
-                "Failed to read automation-rules revision: {}",
-                response.status()
-            ));
-        }
+        let response = send_checked(
+            self.apply_auth(request)?,
+            "Failed to read automation-rules revision",
+        )
+        .await?;
         let value = response
             .headers()
             .get("x-aether-configuration-revision")
@@ -537,19 +377,15 @@ impl RuleClient {
         Ok(value)
     }
 
-    fn require_rule_execution_auth(&self, confirmed: bool) -> Result<()> {
+    fn require_rule_execution_auth(&self, confirmed: bool) -> Result<&str> {
         if !confirmed {
-            return Err(anyhow::anyhow!(
-                "manual rule execution requires explicit confirmation"
-            ));
+            anyhow::bail!("manual rule execution requires explicit confirmation");
         }
-        crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-        if self.access_token.is_none() {
-            return Err(anyhow::anyhow!(
-                "manual rule execution requires AETHER_ACCESS_TOKEN from an authenticated Admin or Engineer session"
-            ));
-        }
-        Ok(())
+        require_access_token(
+            &self.base_url,
+            self.access_token.as_deref(),
+            "manual rule execution",
+        )
     }
 }
 
@@ -560,7 +396,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
-    async fn list_rules_attaches_bearer_when_access_token_is_present() {
+    async fn list_rules_attaches_bearer_when_access_token_is_present() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/rules"))
@@ -570,13 +406,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client =
-            RuleClient::with_access_token(&server.uri(), "signed-access-token").expect("client");
-        client.list_rules().await.expect("authenticated list");
+        let client = RuleClient::with_access_token(&server.uri(), "signed-access-token")?;
+        client.list_rules().await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_rules_stays_unauthenticated_without_access_token() {
+    async fn list_rules_stays_unauthenticated_without_access_token() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/rules"))
@@ -585,24 +421,48 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = RuleClient {
-            client: reqwest::Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
-        client.list_rules().await.expect("tokenless list");
+        let client = RuleClient::from_token(&server.uri(), None)?;
+        client.list_rules().await?;
 
-        let requests = server.received_requests().await.expect("received requests");
+        let requests = server
+            .received_requests()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("request recording disabled"))?;
         assert!(
             requests
                 .iter()
                 .all(|request| !request.headers.contains_key("authorization")),
             "tokenless reads must not carry an authorization header"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn execute_rule_sends_the_gateway_confirmation_header() {
+    async fn rule_edit_checks_confirmation_before_reading_the_revision() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        let client = RuleClient::with_access_token(&server.uri(), "test-token")?;
+        assert!(client.set_rule_enabled(7, true, false).await.is_err());
+        assert_eq!(server.received_requests().await.map(|r| r.len()), Some(0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_revision_stops_the_write() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/rules"))
+            .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"0\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = RuleClient::with_access_token(&server.uri(), "test-token")?;
+        assert!(client.delete_rule(7, true).await.is_err());
+        assert_eq!(server.received_requests().await.map(|r| r.len()), Some(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_rule_sends_the_gateway_confirmation_header() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/rules/7/execute"))
@@ -613,21 +473,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client =
-            RuleClient::with_access_token(&server.uri(), "signed-access-token").expect("client");
-        client
-            .execute_rule(7, true)
-            .await
-            .expect("governed execute");
+        let client = RuleClient::with_access_token(&server.uri(), "signed-access-token")?;
+        client.execute_rule(7, true).await?;
+        Ok(())
     }
 
     #[test]
-    fn bearer_writes_reject_remote_plaintext_before_token_access() {
-        let client = RuleClient {
-            client: reqwest::Client::new(),
-            base_url: "http://192.0.2.10:6002".to_string(),
-            access_token: None,
-        };
+    fn bearer_writes_reject_remote_plaintext_before_token_access() -> anyhow::Result<()> {
+        let client = RuleClient::from_token("http://192.0.2.10:6002", None)?;
 
         for result in [
             client.require_rule_management_auth(true),
@@ -636,5 +489,6 @@ mod tests {
             let error = result.expect_err("remote plaintext must fail closed");
             assert!(error.to_string().contains("refusing to send"), "{error:#}");
         }
+        Ok(())
     }
 }

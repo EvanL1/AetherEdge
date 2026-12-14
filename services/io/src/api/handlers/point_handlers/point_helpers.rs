@@ -11,16 +11,9 @@ use crate::api::routes::AppState;
 
 /// Resolve point type letter (T/S/C/A) to database table name
 pub(super) fn point_type_to_table(point_type: &str) -> Result<&'static str, AppError> {
-    match point_type {
-        "T" | "t" => Ok("telemetry_points"),
-        "S" | "s" => Ok("signal_points"),
-        "C" | "c" => Ok("control_points"),
-        "A" | "a" => Ok("adjustment_points"),
-        _ => Err(AppError::bad_request(format!(
-            "Invalid point type '{}'. Must be T, S, C, or A",
-            point_type
-        ))),
-    }
+    crate::point_topology::PointKind::parse(point_type)
+        .map(crate::point_topology::PointKind::table)
+        .map_err(AppError::bad_request)
 }
 
 // ----------------------------------------------------------------------------

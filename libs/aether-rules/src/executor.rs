@@ -696,9 +696,8 @@ impl RuleExecutor {
         rule_id: i64,
         execution: RuleExecutionContext,
     ) -> Option<&'a str> {
-        let input_vars = vec![input.clone()];
         let outcome = match self
-            .read_rule_variables_for_execution(execution, &input_vars, values)
+            .read_rule_variables_for_execution(execution, std::slice::from_ref(input), values)
             .await
         {
             Ok(o) => o,

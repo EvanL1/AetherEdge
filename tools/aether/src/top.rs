@@ -5,7 +5,7 @@
 //!
 //! Drawing logic is in `top_draw.rs`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::ExecutableCommand;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{
@@ -115,15 +115,12 @@ pub(crate) struct TopState {
     pub points: Vec<PointRow>,
     pub pt_table: TableState,
     pub hide_zero: bool,
-    pub last_ch_id: Option<u32>,
     pub instances: Vec<InstanceInfo>,
     pub inst_table: TableState,
     pub inst_points: Vec<InstPointRow>,
     pub inst_pt_table: TableState,
-    pub last_inst_id: Option<u32>,
     pub rules: Vec<RuleInfo>,
     pub rule_table: TableState,
-    pub last_refresh: Instant,
     pub host_display: String,
     pub error_msg: Option<String>,
     pub shm_ok: bool,
@@ -139,15 +136,12 @@ impl TopState {
             points: Vec::new(),
             pt_table: TableState::default(),
             hide_zero: false,
-            last_ch_id: None,
             instances: Vec::new(),
             inst_table: TableState::default(),
             inst_points: Vec::new(),
             inst_pt_table: TableState::default(),
-            last_inst_id: None,
             rules: Vec::new(),
             rule_table: TableState::default(),
-            last_refresh: Instant::now() - Duration::from_secs(10),
             host_display,
             error_msg: None,
             shm_ok: false,
@@ -230,511 +224,254 @@ impl TopState {
 // ─── Entry Point ────────────────────────────────────────────────────────────
 
 pub async fn run_top(io_url: &str, automation_url: &str) -> Result<()> {
-    let handle = tokio::runtime::Handle::current();
     let client = crate::gateway_client::builder(io_url)?
         .timeout(Duration::from_secs(5))
         .build()?;
-
-    let host_display = io_url
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split(':')
-        .next()
-        .unwrap_or("localhost")
-        .to_string();
-    let mut state = TopState::new(host_display);
+    let url = reqwest::Url::parse(io_url)?;
+    let mut state = TopState::new(url.host_str().unwrap_or("localhost").to_owned());
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    stdout.execute(EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let result = async {
+        stdout.execute(EnterAlternateScreen)?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(&mut stdout))?;
+        let mut refresh_at = Instant::now();
+        loop {
+            if Instant::now() >= refresh_at {
+                state.error_msg = refresh(&client, io_url, automation_url, &mut state)
+                    .await
+                    .err()
+                    .map(|err| err.to_string());
+                refresh_at = Instant::now() + Duration::from_secs(1);
+            }
+            terminal.draw(|f| crate::top_draw::draw_ui(f, &state))?;
 
-    let urls = Urls {
-        io: io_url.to_string(),
-        automation: automation_url.to_string(),
-    };
-
-    let result = tokio::task::block_in_place(|| {
-        run_event_loop(&mut terminal, &client, &urls, &mut state, &handle)
-    });
-
+            let wait = refresh_at.saturating_duration_since(Instant::now());
+            if tokio::task::block_in_place(|| event::poll(wait))?
+                && let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                if key.code == KeyCode::Char('q') {
+                    return Ok(());
+                }
+                let previous = (state.view, state.depth);
+                handle_key(key.code, &mut state);
+                if previous != (state.view, state.depth) || key.code == KeyCode::Char('r') {
+                    refresh_at = Instant::now();
+                }
+            }
+        }
+    }
+    .await;
     disable_raw_mode()?;
-    terminal.backend_mut().execute(LeaveAlternateScreen)?;
+    stdout.execute(LeaveAlternateScreen)?;
     result
 }
 
-struct Urls {
-    io: String,
-    automation: String,
-}
-
-// ─── Event Loop ─────────────────────────────────────────────────────────────
-
-fn run_event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    client: &Client,
-    urls: &Urls,
-    state: &mut TopState,
-    handle: &tokio::runtime::Handle,
-) -> Result<()> {
-    loop {
-        if state.last_refresh.elapsed() >= Duration::from_secs(1) {
-            do_refresh(handle, client, urls, state);
-        }
-
-        if state.view == View::Channels && state.selected_ch_id() != state.last_ch_id {
-            reload_ch_points(handle, client, &urls.io, state);
-        }
-        if state.view == View::Instances
-            && state.depth == Depth::Detail
-            && state.selected_inst_id() != state.last_inst_id
-        {
-            reload_inst_points(handle, client, &urls.automation, state);
-        }
-
-        terminal.draw(|f| crate::top_draw::draw_ui(f, state))?;
-
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-            && handle_key(key.code, state, handle, client, urls)
-        {
-            return Ok(());
-        }
-    }
-}
-
-/// Returns true if the app should exit.
-fn handle_key(
-    code: KeyCode,
-    state: &mut TopState,
-    handle: &tokio::runtime::Handle,
-    client: &Client,
-    urls: &Urls,
-) -> bool {
+fn handle_key(code: KeyCode, state: &mut TopState) {
+    use KeyCode::{BackTab, Char, Down, Enter, Esc, Left, Right, Tab, Up};
     match code {
-        KeyCode::Char('q') => return true,
-        // Esc always goes back one level; never exits
-        KeyCode::Esc => {
-            if state.depth == Depth::Detail {
-                state.depth = Depth::List;
-            }
-            // At list level, Esc is no-op (use q to quit)
-        },
-        KeyCode::Left => {
-            if state.depth == Depth::Detail {
-                state.depth = Depth::List;
-            } else {
-                state.view = state.view.prev();
-            }
-        },
-        KeyCode::Right => {
-            if state.depth == Depth::List {
-                state.view = state.view.next();
-            }
-        },
-        KeyCode::Tab => {
-            state.view = state.view.next();
-            state.depth = Depth::List;
-        },
-        KeyCode::BackTab => {
+        Esc | Left if state.depth == Depth::Detail => state.depth = Depth::List,
+        Left | BackTab => {
             state.view = state.view.prev();
             state.depth = Depth::List;
         },
-        KeyCode::Enter => {
-            if state.depth == Depth::List {
-                match state.view {
-                    View::Channels => {
-                        state.depth = Depth::Detail;
-                        state.pt_table.select(Some(0));
-                    },
-                    View::Instances => {
-                        state.depth = Depth::Detail;
-                        state.inst_pt_table.select(Some(0));
-                        reload_inst_points(handle, client, &urls.automation, state);
-                    },
-                    View::Rules => {},
-                }
-            }
-        },
-        KeyCode::Up | KeyCode::Char('k') => state.move_up(),
-        KeyCode::Down | KeyCode::Char('j') => state.move_down(),
-        KeyCode::Char('z') => state.hide_zero = !state.hide_zero,
-        KeyCode::Char('r') => {
-            do_refresh(handle, client, urls, state);
-            if state.view == View::Channels {
-                reload_ch_points(handle, client, &urls.io, state);
-            }
-            if state.view == View::Instances && state.depth == Depth::Detail {
-                reload_inst_points(handle, client, &urls.automation, state);
-            }
-        },
-        KeyCode::Char('1') => {
-            state.view = View::Channels;
+        Right if state.depth == Depth::Detail => {},
+        Right | Tab => {
+            state.view = state.view.next();
             state.depth = Depth::List;
         },
-        KeyCode::Char('2') => {
-            state.view = View::Instances;
-            state.depth = Depth::List;
+        Enter
+            if state.depth == Depth::List
+                && state.view != View::Rules
+                && state.active_len() != 0
+                && state.error_msg.is_none() =>
+        {
+            state.depth = Depth::Detail;
+            state.active_table().select(Some(0));
         },
-        KeyCode::Char('3') => {
-            state.view = View::Rules;
+        Up | Char('k') => state.move_up(),
+        Down | Char('j') => state.move_down(),
+        Char('z') => state.hide_zero = !state.hide_zero,
+        Char(n @ '1'..='3') => {
+            state.view = View::ALL[n as usize - '1' as usize];
             state.depth = Depth::List;
         },
         _ => {},
     }
-    false
 }
 
-// ─── Refresh ────────────────────────────────────────────────────────────────
-
-fn do_refresh(handle: &tokio::runtime::Handle, client: &Client, urls: &Urls, state: &mut TopState) {
-    let prev_pt = state.pt_table.selected();
-
-    if let Ok(chs) = handle.block_on(fetch_channels(client, &urls.io)) {
-        state.channels = chs;
-        clamp_select(&mut state.ch_table, state.channels.len());
+// Keep the selected parent fixed while viewing its points, even if the list reorders.
+async fn refresh(client: &Client, io: &str, automation: &str, state: &mut TopState) -> Result<()> {
+    match (state.view, state.depth) {
+        (View::Channels, Depth::List) => {
+            state.channels = fetch_channels(client, io).await?;
+            clamp_select(&mut state.ch_table, state.channels.len());
+        },
+        (View::Instances, Depth::List) => {
+            state.instances = fetch_instances(client, automation).await?;
+            clamp_select(&mut state.inst_table, state.instances.len());
+        },
+        (View::Rules, _) => {
+            state.rules = fetch_rules(client, automation).await?;
+            clamp_select(&mut state.rule_table, state.rules.len());
+        },
+        (View::Channels, Depth::Detail) => {
+            let id = state.selected_ch_id().context("No channel selected")?;
+            (state.points, state.shm_ok) = load_points(client, io, id).await?;
+            let visible = state.visible_points().len();
+            clamp_select(&mut state.pt_table, visible);
+        },
+        (View::Instances, Depth::Detail) => {
+            let id = state.selected_inst_id().context("No instance selected")?;
+            (state.inst_points, state.shm_ok) = fetch_inst_points(client, automation, id).await?;
+            clamp_select(&mut state.inst_pt_table, state.inst_points.len());
+        },
     }
-
-    if let Some(ch_id) = state.selected_ch_id()
-        && state.last_ch_id == Some(ch_id)
-        && let Ok((pts, shm_ok)) = handle.block_on(load_points(client, &urls.io, ch_id))
-    {
-        state.points = pts;
-        state.shm_ok = shm_ok;
-        let max = state.visible_points().len().saturating_sub(1);
-        state.pt_table.select(prev_pt.map(|s| s.min(max)));
-    }
-
-    if state.view == View::Instances
-        && state.depth == Depth::Detail
-        && let Some(inst_id) = state.selected_inst_id()
-    {
-        let prev_ipt = state.inst_pt_table.selected();
-        if let Ok((pts, shm_ok)) =
-            handle.block_on(fetch_inst_points(client, &urls.automation, inst_id))
-        {
-            state.inst_points = pts;
-            state.shm_ok |= shm_ok;
-            let max = state.inst_points.len().saturating_sub(1);
-            state.inst_pt_table.select(prev_ipt.map(|s| s.min(max)));
-        }
-    }
-
-    if let Ok(insts) = handle.block_on(fetch_instances(client, &urls.automation)) {
-        state.instances = insts;
-        clamp_select(&mut state.inst_table, state.instances.len());
-    }
-
-    if let Ok(rules) = handle.block_on(fetch_rules(client, &urls.automation)) {
-        state.rules = rules;
-        clamp_select(&mut state.rule_table, state.rules.len());
-    }
-
-    state.error_msg = None;
-    state.last_refresh = Instant::now();
-}
-
-fn reload_ch_points(
-    handle: &tokio::runtime::Handle,
-    client: &Client,
-    io_url: &str,
-    state: &mut TopState,
-) {
-    let ch_id = state.selected_ch_id();
-    state.last_ch_id = ch_id;
-    if let Some(id) = ch_id
-        && let Ok((pts, shm_ok)) = handle.block_on(load_points(client, io_url, id))
-    {
-        state.points = pts;
-        state.shm_ok = shm_ok;
-        state.pt_table.select(Some(0));
-    }
-}
-
-fn reload_inst_points(
-    handle: &tokio::runtime::Handle,
-    client: &Client,
-    automation_url: &str,
-    state: &mut TopState,
-) {
-    let inst_id = state.selected_inst_id();
-    state.last_inst_id = inst_id;
-    if let Some(id) = inst_id
-        && let Ok((pts, shm_ok)) = handle.block_on(fetch_inst_points(client, automation_url, id))
-    {
-        state.inst_points = pts;
-        state.shm_ok |= shm_ok;
-        state.inst_pt_table.select(Some(0));
-    }
+    Ok(())
 }
 
 fn clamp_select(table: &mut TableState, len: usize) {
-    if len == 0 {
-        table.select(None);
-    } else if table.selected().is_none() {
-        table.select(Some(0));
-    } else if let Some(s) = table.selected()
-        && s >= len
-    {
-        table.select(Some(len - 1));
-    }
+    let selected = table.selected().unwrap_or_default();
+    table.select(len.checked_sub(1).map(|last| selected.min(last)));
 }
 
-// ─── Data Fetching ──────────────────────────────────────────────────────────
+async fn get_data(client: &Client, url: &str) -> Result<Value> {
+    let token = crate::transport_security::access_token_from_env();
+    let request = crate::transport_security::apply_auth(url, token.as_deref(), client.get(url))?;
+    let mut json: Value = request.send().await?.error_for_status()?.json().await?;
+    json.get_mut("data")
+        .map(Value::take)
+        .context("Missing API response data")
+}
 
-async fn fetch_channels(client: &Client, base_url: &str) -> Result<Vec<ChannelInfo>> {
-    let json: Value = client
-        .get(format!("{base_url}/api/channels"))
-        .send()
-        .await?
-        .json()
-        .await?;
-
-    let raw = json
-        .pointer("/data/list")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut out = Vec::with_capacity(raw.len());
-    for ch in &raw {
-        let id = ch["id"].as_u64().unwrap_or(0) as u32;
+async fn fetch_channels(client: &Client, base: &str) -> Result<Vec<ChannelInfo>> {
+    let url = format!("{base}/api/channels");
+    let data = get_data(client, &url).await?;
+    let list = data["list"].as_array().context("Missing channel list")?;
+    let mut channels = Vec::with_capacity(list.len());
+    for ch in list {
+        let id = ch["id"].as_u64().unwrap_or_default() as u32;
         if id == 0 {
             continue;
         }
-        out.push(build_channel(client, base_url, id, ch).await);
-    }
-    out.sort_by_key(|c| c.id);
-    Ok(out)
-}
-
-async fn build_channel(client: &Client, base_url: &str, id: u32, ch: &Value) -> ChannelInfo {
-    let name = ch["name"].as_str().unwrap_or("").to_string();
-    let protocol = ch["protocol"].as_str().unwrap_or("").to_string();
-    let (connected, error_count, read_count, point_count, address) =
-        fetch_ch_stats(client, base_url, id).await;
-    ChannelInfo {
-        id,
-        name,
-        protocol,
-        connected,
-        error_count,
-        read_count,
-        point_count,
-        address,
-    }
-}
-
-async fn fetch_ch_stats(
-    client: &Client,
-    base_url: &str,
-    id: u32,
-) -> (bool, u64, u64, usize, String) {
-    let url = format!("{base_url}/api/channels/{id}/status");
-    let Ok(resp) = client.get(&url).send().await else {
-        return (false, 0, 0, 0, String::new());
-    };
-    let Ok(json): Result<Value, _> = resp.json().await else {
-        return (false, 0, 0, 0, String::new());
-    };
-    let d = json.pointer("/data").unwrap_or(&Value::Null);
-    let s = d.get("statistics").unwrap_or(&Value::Null);
-    let x = s.get("extra").unwrap_or(&Value::Null);
-    (
-        d["connected"].as_bool().unwrap_or(false),
-        s["error_count"].as_u64().unwrap_or(0),
-        s["read_count"].as_u64().unwrap_or(0),
-        x["points"].as_u64().unwrap_or(0) as usize,
-        x["address"].as_str().unwrap_or("").to_string(),
-    )
-}
-
-async fn load_points(client: &Client, base_url: &str, ch_id: u32) -> Result<(Vec<PointRow>, bool)> {
-    let defs = fetch_point_defs(client, base_url, ch_id).await?;
-    let mut rows = Vec::with_capacity(defs.len());
-    let mut shm_reachable = defs.is_empty();
-
-    for (pid, name, unit) in defs {
-        let sample = match fetch_channel_sample(client, base_url, ch_id, pid).await {
-            Ok(sample) => {
-                shm_reachable = true;
-                sample
-            },
-            Err(_) => None,
+        // Disabled channels have a configuration but no runtime diagnostics.
+        let status = if ch["enabled"] == false {
+            Value::Null
+        } else {
+            get_data(client, &format!("{url}/{id}/status"))
+                .await
+                .unwrap_or_default()
         };
-        let (value, ts_ms) = sample.unwrap_or((f64::NAN, 0));
-        rows.push(PointRow {
-            point_id: pid,
-            value,
-            ts_ms,
-            name,
-            unit,
+        let stats = &status["statistics"];
+        let extra = &stats["extra"];
+        channels.push(ChannelInfo {
+            id,
+            name: ch["name"].as_str().unwrap_or_default().into(),
+            protocol: ch["protocol"].as_str().unwrap_or_default().into(),
+            connected: status["connected"]
+                .as_bool()
+                .or_else(|| ch["connected"].as_bool())
+                .unwrap_or_default(),
+            error_count: stats["error_count"].as_u64().unwrap_or_default(),
+            read_count: stats["read_count"].as_u64().unwrap_or_default(),
+            point_count: extra["points"].as_u64().unwrap_or_default() as usize,
+            address: extra["address"].as_str().unwrap_or_default().into(),
         });
     }
-
-    Ok((rows, shm_reachable))
+    channels.sort_by_key(|c| c.id);
+    Ok(channels)
 }
 
-async fn fetch_point_defs(
-    client: &Client,
-    base_url: &str,
-    ch_id: u32,
-) -> Result<Vec<(u32, String, String)>> {
-    let json: Value = client
-        .get(format!("{base_url}/api/channels/{ch_id}/points"))
-        .send()
-        .await?
-        .json()
-        .await?;
-
-    let arr = json
-        .pointer("/data/telemetry")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    Ok(arr
-        .iter()
-        .map(|p| {
-            (
-                p["point_id"].as_u64().unwrap_or(0) as u32,
-                p["signal_name"].as_str().unwrap_or("").to_string(),
-                p["unit"].as_str().unwrap_or("").to_string(),
-            )
-        })
-        .collect())
+async fn load_points(client: &Client, base: &str, id: u32) -> Result<(Vec<PointRow>, bool)> {
+    let url = format!("{base}/api/channels/{id}");
+    let data = get_data(client, &format!("{url}/points?type=T")).await?;
+    let defs = data["telemetry"]
+        .as_array()
+        .context("Missing telemetry list")?;
+    let mut rows = Vec::with_capacity(defs.len());
+    let mut reachable = defs.is_empty();
+    for p in defs {
+        let point_id = p["point_id"].as_u64().unwrap_or_default() as u32;
+        let sample = get_data(client, &format!("{url}/T/{point_id}")).await;
+        reachable |= sample.is_ok();
+        let (value, ts_ms) = sample
+            .as_ref()
+            .ok()
+            .and_then(parse_live_sample)
+            .unwrap_or((f64::NAN, 0));
+        rows.push(PointRow {
+            point_id,
+            value,
+            ts_ms,
+            name: p["signal_name"].as_str().unwrap_or_default().into(),
+            unit: p["unit"].as_str().unwrap_or_default().into(),
+        });
+    }
+    Ok((rows, reachable))
 }
 
-async fn fetch_channel_sample(
-    client: &Client,
-    base_url: &str,
-    channel_id: u32,
-    point_id: u32,
-) -> Result<Option<(f64, u64)>> {
-    let response = client
-        .get(format!("{base_url}/api/channels/{channel_id}/T/{point_id}"))
-        .send()
-        .await?
-        .error_for_status()?;
-    let json: Value = response.json().await?;
-    Ok(json.pointer("/data").and_then(parse_live_sample))
-}
-
-async fn fetch_instances(client: &Client, base_url: &str) -> Result<Vec<InstanceInfo>> {
-    let json: Value = client
-        .get(format!("{base_url}/api/instances"))
-        .send()
-        .await?
-        .json()
-        .await?;
-
-    let arr = json
-        .pointer("/data/list")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    Ok(arr
+async fn fetch_instances(client: &Client, base: &str) -> Result<Vec<InstanceInfo>> {
+    let data = get_data(client, &format!("{base}/api/instances")).await?;
+    let list = data["list"].as_array().context("Missing instance list")?;
+    Ok(list
         .iter()
         .map(|i| InstanceInfo {
-            id: i["instance_id"].as_u64().unwrap_or(0) as u32,
-            name: i["instance_name"].as_str().unwrap_or("").to_string(),
-            product: i["product_name"].as_str().unwrap_or("").to_string(),
+            id: i["instance_id"].as_u64().unwrap_or_default() as u32,
+            name: i["instance_name"].as_str().unwrap_or_default().into(),
+            product: i["product_name"].as_str().unwrap_or_default().into(),
         })
         .collect())
 }
 
-async fn fetch_rules(client: &Client, base_url: &str) -> Result<Vec<RuleInfo>> {
-    let json: Value = client
-        .get(format!("{base_url}/api/rules"))
-        .send()
-        .await?
-        .json()
-        .await?;
-
-    let arr = json
-        .pointer("/data/list")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    Ok(arr
+async fn fetch_rules(client: &Client, base: &str) -> Result<Vec<RuleInfo>> {
+    let data = get_data(client, &format!("{base}/api/rules")).await?;
+    let list = data["list"].as_array().context("Missing rule list")?;
+    Ok(list
         .iter()
         .map(|r| RuleInfo {
-            id: r["id"].as_i64().unwrap_or(0),
-            name: r["name"].as_str().unwrap_or("").to_string(),
-            enabled: r["enabled"].as_bool().unwrap_or(false),
-            description: r["description"].as_str().unwrap_or("").to_string(),
+            id: r["id"].as_i64().unwrap_or_default(),
+            name: r["name"].as_str().unwrap_or_default().into(),
+            enabled: r["enabled"].as_bool().unwrap_or_default(),
+            description: r["description"].as_str().unwrap_or_default().into(),
         })
         .collect())
 }
 
 async fn fetch_inst_points(
     client: &Client,
-    automation_url: &str,
-    inst_id: u32,
+    base: &str,
+    id: u32,
 ) -> Result<(Vec<InstPointRow>, bool)> {
-    let json: Value = client
-        .get(format!("{automation_url}/api/instances/{inst_id}/points"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    let data = json.pointer("/data").unwrap_or(&Value::Null);
-    let live_response = client
-        .get(format!("{automation_url}/api/instances/{inst_id}/data"))
-        .send()
-        .await;
-    let (live, shm_reachable) = match live_response {
-        Ok(response) if response.status().is_success() => {
-            let json = response.json::<Value>().await.unwrap_or(Value::Null);
-            (json.pointer("/data").cloned().unwrap_or(Value::Null), true)
-        },
-        _ => (Value::Null, false),
-    };
-
+    let url = format!("{base}/api/instances/{id}");
+    let data = get_data(client, &format!("{url}/points")).await?;
+    let live = get_data(client, &format!("{url}/data")).await;
+    let reachable = live.is_ok();
+    let live = live.unwrap_or_default();
     let mut rows = Vec::new();
-    if let Some(arr) = data.get("measurements").and_then(|v| v.as_array()) {
-        for p in arr {
-            let pid = p["measurement_id"].as_u64().unwrap_or(0) as u32;
-            let sample = live
-                .pointer(&format!("/measurements/{pid}"))
-                .and_then(parse_live_sample);
-            let (value, ts_ms) = sample.unwrap_or((f64::NAN, 0));
+    for (group, id_key, kind, arrow) in [
+        ("measurements", "measurement_id", "M", "←"),
+        ("actions", "action_id", "A", "→"),
+    ] {
+        let Some(defs) = data[group].as_array() else {
+            continue;
+        };
+        for p in defs {
+            let point_id = p[id_key].as_u64().unwrap_or_default() as u32;
+            let (value, ts_ms) =
+                parse_live_sample(&live[group][point_id.to_string()]).unwrap_or((f64::NAN, 0));
             rows.push(InstPointRow {
-                point_id: pid,
-                kind: "M",
-                name: p["name"].as_str().unwrap_or("").to_string(),
+                point_id,
+                kind,
                 value,
-                unit: p["unit"].as_str().unwrap_or("").to_string(),
-                routing: format_routing(p, "←"),
                 ts_ms,
+                name: p["name"].as_str().unwrap_or_default().into(),
+                unit: p["unit"].as_str().unwrap_or_default().into(),
+                routing: format_routing(p, arrow),
             });
         }
     }
-    if let Some(arr) = data.get("actions").and_then(|v| v.as_array()) {
-        for p in arr {
-            let pid = p["action_id"].as_u64().unwrap_or(0) as u32;
-            let sample = live
-                .pointer(&format!("/actions/{pid}"))
-                .and_then(parse_live_sample);
-            let (value, ts_ms) = sample.unwrap_or((f64::NAN, 0));
-            rows.push(InstPointRow {
-                point_id: pid,
-                kind: "A",
-                name: p["name"].as_str().unwrap_or("").to_string(),
-                value,
-                unit: p["unit"].as_str().unwrap_or("").to_string(),
-                routing: format_routing(p, "→"),
-                ts_ms,
-            });
-        }
-    }
-    Ok((rows, shm_reachable))
+    Ok((rows, reachable))
 }
 
 /// Format routing info from point JSON: "← Ch1:T.5" or "→ Ch1:C.3"
@@ -811,7 +548,37 @@ fn parse_live_sample(sample: &Value) -> Option<(f64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_live_sample;
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    #[tokio::test]
+    async fn refreshing_a_list_only_reads_the_visible_view() -> Result<()> {
+        let api = MockServer::start().await;
+        Mock::given(path("/api/instances"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"list":[{"instance_id":7,"instance_name":"pump"}]}
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+        let mut state = TopState::new("localhost".into());
+        handle_key(KeyCode::Tab, &mut state);
+        refresh(&Client::new(), &api.uri(), &api.uri(), &mut state).await?;
+        assert_eq!(state.selected_inst_id(), Some(7));
+        assert_eq!(api.received_requests().await.unwrap_or_default().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_list_is_an_error_instead_of_an_empty_view() -> Result<()> {
+        let api = MockServer::start().await;
+        Mock::given(path("/api/rules"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({})))
+            .mount(&api)
+            .await;
+        assert!(fetch_rules(&Client::new(), &api.uri()).await.is_err());
+        Ok(())
+    }
 
     #[test]
     fn parses_shm_samples_from_channel_and_instance_apis() {

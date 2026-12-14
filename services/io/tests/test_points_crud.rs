@@ -108,6 +108,35 @@ async fn make_request(
 // ============================================================================
 
 #[tokio::test]
+async fn batch_reports_one_committed_revision_and_rejects_unknown_update_fields() -> Result<()> {
+    let mut app = create_test_app().await?;
+    let uri = "/api/channels/1001/points/batch";
+    let batch = json!({
+        "create": [{"point_type": "T", "point_id": 17, "data": {"signal_name": "test"}}],
+        "update": [{"point_type": "T", "point_id": 17, "data": {"scale": 2.0}}]
+    });
+    let (status, body) = make_request(&mut app, "POST", uri, Some(batch)).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let receipt = &body["data"];
+    assert_eq!(receipt["resulting_revision"], 2);
+    assert_eq!(receipt["total_operations"], 2);
+    assert_eq!(receipt["succeeded"], 2);
+    assert_eq!(receipt["failed"], 0);
+    assert_eq!(receipt["errors"], json!([]));
+    assert_eq!(receipt["operation_stats"]["create"]["succeeded"], 1);
+    assert_eq!(receipt["operation_stats"]["update"]["succeeded"], 1);
+    assert_eq!(receipt["operation_stats"]["delete"]["total"], 0);
+    let invalid = json!({
+        "update": [{"point_type": "T", "point_id": 17, "data": {"scale": 4.0, "typo": true}}]
+    });
+    let (status, error) = make_request(&mut app, "POST", uri, Some(invalid)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let (_, channel) = make_request(&mut app, "GET", "/api/channels/1001", None).await?;
+    assert_eq!(channel["data"]["revision"], 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_telemetry_point_crud_lifecycle() -> Result<()> {
     let mut app = create_test_app().await?;
 

@@ -1,6 +1,4 @@
-//! Service management module for Docker operations
-//!
-//! Provides functionality to manage AetherEdge services
+//! Manage AetherEdge services with Docker Compose or systemd.
 
 use anyhow::Result;
 use clap::Subcommand;
@@ -10,35 +8,30 @@ use std::process::Command;
 
 #[derive(Subcommand)]
 pub enum ServiceCommands {
-    /// Start services
     #[command(about = "Start one or more AetherEdge services")]
     Start {
         /// Service names (optional, starts all if not specified)
         services: Vec<String>,
     },
 
-    /// Stop services
     #[command(about = "Stop one or more AetherEdge services")]
     Stop {
         /// Service names (optional, stops all if not specified)
         services: Vec<String>,
     },
 
-    /// Restart services
     #[command(about = "Restart one or more AetherEdge services")]
     Restart {
         /// Service names (optional, restarts all if not specified)
         services: Vec<String>,
     },
 
-    /// Show service status
     #[command(about = "Display status of AetherEdge services")]
     Status {
         /// Service names (optional, shows all if not specified)
         services: Vec<String>,
     },
 
-    /// View service logs
     #[command(about = "View logs for AetherEdge services")]
     Logs {
         /// Service name
@@ -51,18 +44,15 @@ pub enum ServiceCommands {
         tail: String,
     },
 
-    /// Build Docker images
     #[command(about = "Build Docker images for services")]
     Build {
         /// Service names (optional, builds all if not specified)
         services: Vec<String>,
     },
 
-    /// Pull Docker images
     #[command(about = "Pull latest Docker images")]
     Pull,
 
-    /// Clean up Docker resources
     #[command(about = "Clean up Docker volumes and networks")]
     Clean {
         /// Also remove volumes (long form only; -v is the global verbose flag)
@@ -70,7 +60,6 @@ pub enum ServiceCommands {
         volumes: bool,
     },
 
-    /// Refresh Docker images by recreating containers
     #[command(about = "Force recreate containers with latest images")]
     Refresh {
         /// Service names (optional, refreshes all if not specified)
@@ -88,61 +77,35 @@ pub async fn handle_command(
     cmd: ServiceCommands,
     mode: crate::deploy_mode::DeployMode,
 ) -> Result<()> {
+    use crate::deploy_mode::DeployMode::{Docker, Systemd};
+    use ServiceCommands::*;
+
     match cmd {
-        ServiceCommands::Start { services } => {
+        Start { services } => {
             match mode {
-                crate::deploy_mode::DeployMode::Docker => {
+                Docker => {
                     ensure_logs_dir_exists()?;
-
-                    let mut args = vec!["up".to_string(), "-d".to_string()];
-
-                    // Filter out "all" keyword and add specific service names
-                    let filtered_services: Vec<String> = services
-                        .into_iter()
-                        .filter(|s| s.to_lowercase() != "all")
-                        .map(|service| compose_service_target(&service))
-                        .collect();
-
-                    args.extend(filtered_services);
-                    execute_docker_compose_str(&args)?;
+                    execute_docker_compose(&build_docker_compose_args("up", "-d", services))?;
                 },
-                crate::deploy_mode::DeployMode::Systemd => {
-                    execute_systemctl(&build_systemctl_args("start", &services))?;
-                },
+                Systemd => execute_systemctl(&build_systemctl_args("start", &services))?,
             }
             println!("Services started");
         },
-        ServiceCommands::Stop { services } => {
+        Stop { services } => {
             match mode {
-                crate::deploy_mode::DeployMode::Docker => {
-                    let args = build_docker_compose_args("stop", "", services);
-                    execute_docker_compose_str(&args)?;
-                },
-                crate::deploy_mode::DeployMode::Systemd => {
-                    execute_systemctl(&build_systemctl_args("stop", &services))?;
-                },
+                Docker => execute_docker_compose(&build_docker_compose_args("stop", "", services))?,
+                Systemd => execute_systemctl(&build_systemctl_args("stop", &services))?,
             }
             println!("Services stopped");
         },
-        ServiceCommands::Restart { services } => {
+        Restart { services } => {
             match mode {
-                crate::deploy_mode::DeployMode::Docker => {
+                Docker => {
                     ensure_logs_dir_exists()?;
-
-                    let filtered: Vec<String> = services
-                        .into_iter()
-                        .filter(|s| !s.eq_ignore_ascii_case("all"))
-                        .collect();
-
-                    if filtered.is_empty() {
-                        // Restart all: dependency-aware order
-                        // io writes SHM, automation reads it — io must start first
-                        println!("Restarting services in dependency order...");
-                        println!("  [1/3] io (SHM writer)");
+                    if services.iter().all(|s| s.eq_ignore_ascii_case("all")) {
+                        // IO writes SHM. Restart it before automation and the other readers.
                         execute_docker_compose(&["restart", "aether-io"])?;
-                        println!("  [2/3] automation (SHM reader)");
                         execute_docker_compose(&["restart", "aether-automation"])?;
-                        println!("  [3/3] remaining services");
                         execute_docker_compose(&[
                             "restart",
                             "aether-api",
@@ -151,215 +114,121 @@ pub async fn handle_command(
                             "aether-uplink",
                         ])?;
                     } else {
-                        let args = build_docker_compose_args("restart", "", filtered);
-                        execute_docker_compose_str(&args)?;
+                        execute_docker_compose(&build_docker_compose_args(
+                            "restart", "", services,
+                        ))?;
                     }
                 },
-                crate::deploy_mode::DeployMode::Systemd => {
-                    execute_systemctl(&build_systemctl_args("restart", &services))?;
-                },
+                Systemd => execute_systemctl(&build_systemctl_args("restart", &services))?,
             }
             println!("Services restarted");
         },
-        ServiceCommands::Status { services } => match mode {
-            crate::deploy_mode::DeployMode::Docker => {
-                let filtered_services: Vec<String> = services
-                    .into_iter()
-                    .filter(|s| !s.eq_ignore_ascii_case("all"))
-                    .map(|service| compose_service_target(&service))
-                    .collect();
-
-                let args = if filtered_services.is_empty() {
-                    vec!["ps"]
-                } else {
-                    let mut args = vec!["ps"];
-                    for service in &filtered_services {
-                        args.push(service.as_str());
-                    }
-                    args
-                };
-                execute_docker_compose(&args)?;
-            },
-            crate::deploy_mode::DeployMode::Systemd => {
-                execute_systemctl(&build_systemctl_args("status", &services))?;
-            },
+        Status { services } => match mode {
+            Docker => execute_docker_compose(&build_docker_compose_args("ps", "", services))?,
+            Systemd => execute_systemctl(&build_systemctl_args("status", &services))?,
         },
-        ServiceCommands::Logs {
+        Logs {
             service,
             follow,
             tail,
         } => match mode {
-            crate::deploy_mode::DeployMode::Docker => {
-                let compose_service = compose_service_target(&service);
+            Docker => {
+                let target = compose_service_target(&service);
                 let mut args = vec!["logs"];
                 if follow {
                     args.push("-f");
                 }
-                args.push("--tail");
-                args.push(&tail);
-                args.push(&compose_service);
+                args.extend(["--tail", &tail, &target]);
                 execute_docker_compose(&args)?;
             },
-            crate::deploy_mode::DeployMode::Systemd => {
-                let unit = service.clone();
-                let mut args = vec!["-u".to_string(), unit];
+            Systemd => {
+                let mut cmd = Command::new("journalctl");
+                cmd.args(["-u", &service]);
                 if follow {
-                    args.push("-f".to_string());
+                    cmd.arg("-f");
                 }
                 if tail != "all" {
-                    args.push("-n".to_string());
-                    args.push(tail);
+                    cmd.args(["-n", &tail]);
                 }
-                let status = Command::new("journalctl").args(&args).status()?;
-                if !status.success() {
+                if !cmd.status()?.success() {
                     anyhow::bail!("journalctl failed for {service}");
                 }
             },
         },
-        ServiceCommands::Build { services } => match mode {
-            crate::deploy_mode::DeployMode::Docker => {
-                let args = build_docker_compose_args("build", "", services);
-                execute_docker_compose_str(&args)?;
-                println!("Images built");
-            },
-            crate::deploy_mode::DeployMode::Systemd => {
-                anyhow::bail!(
-                    "'build' has no meaning in systemd mode (no container images in a bare-metal install) — re-run the .run installer to upgrade binaries instead"
-                );
-            },
-        },
-        ServiceCommands::Pull => match mode {
-            crate::deploy_mode::DeployMode::Docker => {
-                execute_docker_compose(&["pull"])?;
-                println!("Images pulled");
-            },
-            crate::deploy_mode::DeployMode::Systemd => {
-                anyhow::bail!(
-                    "'pull' has no meaning in systemd mode (no container images in a bare-metal install) — re-run the .run installer to upgrade binaries instead"
-                );
-            },
-        },
-        ServiceCommands::Clean { volumes } => match mode {
-            crate::deploy_mode::DeployMode::Docker => {
-                if volumes {
-                    execute_docker_compose(&["down", "-v"])?;
-                    println!("Services stopped and volumes removed");
-                } else {
-                    execute_docker_compose(&["down"])?;
-                    println!("Services stopped");
-                }
-            },
-            crate::deploy_mode::DeployMode::Systemd => {
-                anyhow::bail!(
-                    "'clean' has no meaning in systemd mode (no container images in a bare-metal install) — re-run the .run installer to upgrade binaries instead"
-                );
-            },
-        },
-        ServiceCommands::Refresh {
+        Refresh {
             services,
             pull,
             smart,
         } => match mode {
-            crate::deploy_mode::DeployMode::Systemd => {
-                let _ = pull; // Docker-only concept, unused in this branch
+            Systemd => {
                 if smart {
                     eprintln!(
-                        "note: --smart has no effect in systemd mode (no container images to diff); performing a plain restart"
+                        "note: --smart has no effect in systemd mode; performing a plain restart"
                     );
                 }
                 execute_systemctl(&build_systemctl_args("restart", &services))?;
             },
-            crate::deploy_mode::DeployMode::Docker => {
+            Docker => {
                 ensure_logs_dir_exists()?;
-
+                let targets = refresh_targets(&services);
                 if smart {
-                    println!("Refreshing services with smart mode...");
-                    let target_services = refresh_targets(&services);
-                    let changes = prepare_smart_refresh(
-                        &target_services,
-                        pull,
-                        execute_docker_compose_str,
-                        check_container_image_changed,
-                    )?;
-
-                    // Handle all Rust services (unified aetherems:latest image)
-                    if changes.services_changed {
-                        println!("\nRecreating services...");
-                        execute_docker_compose(&[
-                            "up",
-                            "-d",
-                            "--force-recreate",
-                            "aether-io",
-                            "aether-automation",
-                            "aether-history",
-                            "aether-api",
-                            "aether-uplink",
-                            "aether-alarm",
-                        ])?;
-                        println!("✓ Services recreated");
-                    } else {
-                        println!("✓ Services unchanged (no recreation needed)");
-                    }
-
-                    if changes.timescaledb_targeted {
-                        if changes.timescaledb_changed {
-                            println!("\n⚠️  PostgreSQL history extension image has changed");
-                            println!("\nRecreate PostgreSQL history extension? (yes/NO): ");
-
-                            use std::io::{Write, stdin, stdout};
-                            let mut input = String::new();
-                            stdout().flush()?;
-                            stdin().read_line(&mut input)?;
-
-                            if input.trim() == "yes" {
-                                execute_docker_compose(&[
-                                    "up",
-                                    "-d",
-                                    "--force-recreate",
-                                    "timescaledb",
-                                ])?;
-                                println!("✓ PostgreSQL history extension recreated");
-                            } else {
-                                println!("Skipped PostgreSQL history extension recreation");
-                            }
-                        } else {
-                            println!("✓ PostgreSQL history extension image unchanged");
-                        }
-                    }
-
-                    println!("\nSmart refresh completed successfully");
+                    smart_refresh(&targets, pull)?;
                 } else {
-                    // Force recreation uses Compose's replacement path. Do not tear down
-                    // healthy containers before a requested pull has succeeded.
-                    println!("Refreshing services with latest images (force mode)...");
-
-                    let target_services = refresh_targets(&services);
-                    let full_refresh = target_services.is_empty();
-
-                    if pull && full_refresh {
-                        println!("Pulling latest images for all core services...");
-                    } else if pull {
-                        println!(
-                            "Pulling latest images for selected services: {}",
-                            target_services.join(", ")
-                        );
-                    }
-
-                    force_refresh_services(&target_services, pull, execute_docker_compose_str)?;
-
-                    if full_refresh {
-                        println!("Recreated all core containers with latest images");
-                    } else {
-                        println!(
-                            "Recreated selected services with latest images: {}",
-                            target_services.join(", ")
-                        );
-                    }
-
+                    force_refresh_services(&targets, pull, execute_docker_compose)?;
                     println!("Services refreshed successfully");
                 }
             },
         },
+        Build { .. } | Pull | Clean { .. } if mode == Systemd => {
+            anyhow::bail!(
+                "Container image management is unavailable in systemd mode. Re-run the .run installer to upgrade binaries."
+            );
+        },
+        Build { services } => {
+            execute_docker_compose(&build_docker_compose_args("build", "", services))?;
+            println!("Images built");
+        },
+        Pull => {
+            execute_docker_compose(&["pull"])?;
+            println!("Images pulled");
+        },
+        Clean { volumes: true } => {
+            execute_docker_compose(&["down", "-v"])?;
+            println!("Services stopped and volumes removed");
+        },
+        Clean { volumes: false } => {
+            execute_docker_compose(&["down"])?;
+            println!("Services stopped");
+        },
+    }
+    Ok(())
+}
+
+fn smart_refresh(targets: &[String], pull: bool) -> Result<()> {
+    use std::io::{Write, stdin, stdout};
+
+    let mut changed = prepare_smart_refresh(
+        targets,
+        pull,
+        execute_docker_compose,
+        check_container_image_changed,
+    )?;
+    if service_is_targeted(&changed, "timescaledb") {
+        print!("PostgreSQL history extension image changed. Recreate it? (yes/NO) ");
+        stdout().flush()?;
+        let mut input = String::new();
+        stdin().read_line(&mut input)?;
+        if input.trim() != "yes" {
+            changed.retain(|name| name != "timescaledb");
+            println!("Skipped PostgreSQL history extension recreation");
+        }
+    }
+    // An empty Compose target list means all services, so never pass it through.
+    if !changed.is_empty() {
+        force_refresh_services(&changed, false, execute_docker_compose)?;
+        println!("Recreated {}", changed.join(", "));
+    } else {
+        println!("No containers recreated");
     }
     Ok(())
 }
@@ -398,13 +267,7 @@ fn build_docker_compose_args(command: &str, flag: &str, services: Vec<String>) -
         args.push(flag.to_string());
     }
 
-    let filtered_services: Vec<String> = services
-        .into_iter()
-        .filter(|s| !s.eq_ignore_ascii_case("all"))
-        .map(|service| compose_service_target(&service))
-        .collect();
-
-    args.extend(filtered_services);
+    args.extend(refresh_targets(&services));
     args
 }
 
@@ -416,10 +279,10 @@ fn compose_service_target(service: &str) -> String {
     }
 }
 
-fn extension_is_targeted(target_services: &[String], extension: &str) -> bool {
+fn service_is_targeted(target_services: &[String], name: &str) -> bool {
     target_services
         .iter()
-        .any(|service| service.eq_ignore_ascii_case(extension))
+        .any(|service| service.eq_ignore_ascii_case(name))
 }
 
 const CORE_DOCKER_SERVICES: &[&str] = &[
@@ -430,13 +293,6 @@ const CORE_DOCKER_SERVICES: &[&str] = &[
     "aether-uplink",
     "aether-alarm",
 ];
-
-#[derive(Debug, PartialEq, Eq)]
-struct SmartRefreshChanges {
-    services_changed: bool,
-    timescaledb_targeted: bool,
-    timescaledb_changed: bool,
-}
 
 fn refresh_targets(services: &[String]) -> Vec<String> {
     services
@@ -452,57 +308,46 @@ fn docker_pull_args(target_services: &[String]) -> Vec<String> {
     args
 }
 
-/// Pulls requested images before comparing them with running containers.
-///
-/// Keeping both actions in one helper makes the safety-critical ordering
-/// explicit: a failed pull returns before any change detection or recreation.
+/// A failed pull must return before inspecting or replacing any containers.
 fn prepare_smart_refresh<Execute, ImageChanged>(
     target_services: &[String],
     pull: bool,
     mut execute: Execute,
     mut image_changed: ImageChanged,
-) -> Result<SmartRefreshChanges>
+) -> Result<Vec<String>>
 where
     Execute: FnMut(&[String]) -> Result<()>,
     ImageChanged: FnMut(&str) -> Result<bool>,
 {
-    if pull {
-        println!("Pulling latest images...");
-        execute(&docker_pull_args(target_services))?;
+    // A shared tag can refer to different running images after a partial upgrade.
+    let mut selected = Vec::new();
+    for &service in CORE_DOCKER_SERVICES {
+        if target_services.is_empty() || service_is_targeted(target_services, service) {
+            selected.push(service.to_owned());
+        }
+    }
+    if service_is_targeted(target_services, "timescaledb") {
+        selected.push("timescaledb".into());
+    }
+    if pull && !selected.is_empty() {
+        execute(&docker_pull_args(&selected))?;
     }
 
-    println!("Detecting image changes...");
-
-    // All six core services share aetherems:latest, so one targeted core
-    // container is sufficient to compare the running and local image IDs.
-    let core_probe = if target_services.is_empty() {
-        Some("aether-io")
-    } else {
-        target_services
-            .iter()
-            .map(String::as_str)
-            .find(|service| CORE_DOCKER_SERVICES.contains(service))
-    };
-    let services_changed = match core_probe {
-        Some(container) => image_changed(container)?,
-        None => false,
-    };
-
-    let timescaledb_targeted = extension_is_targeted(target_services, "timescaledb");
-    let timescaledb_changed = timescaledb_targeted && image_changed("aether-timescaledb")?;
-
-    Ok(SmartRefreshChanges {
-        services_changed,
-        timescaledb_targeted,
-        timescaledb_changed,
-    })
+    let mut changed = Vec::new();
+    for service in selected {
+        let container = if service == "timescaledb" {
+            "aether-timescaledb"
+        } else {
+            &service
+        };
+        if image_changed(container)? {
+            changed.push(service);
+        }
+    }
+    Ok(changed)
 }
 
-/// Pulls before asking Compose to replace containers in place.
-///
-/// `docker compose up --force-recreate` avoids the destructive `down` and
-/// `stop`/`rm` prelude. A registry failure therefore leaves the old runtime
-/// untouched, while Compose handles the shortest available replacement path.
+/// Replace in place without stopping containers before a successful pull.
 fn force_refresh_services<Execute>(
     target_services: &[String],
     pull: bool,
@@ -546,7 +391,7 @@ fn execute_systemctl(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn execute_docker_compose(args: &[&str]) -> Result<()> {
+fn execute_docker_compose(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<()> {
     let compose_file = if std::path::Path::new("/opt/AetherEdge/docker-compose.yml").exists() {
         "/opt/AetherEdge/docker-compose.yml"
     } else if std::path::Path::new("docker-compose.yml").exists() {
@@ -566,30 +411,19 @@ fn execute_docker_compose(args: &[&str]) -> Result<()> {
         .map(|s| s.success())
         .unwrap_or(false);
 
-    let output = if use_v2 {
-        let mut full_args = vec!["compose", "-f", compose_file];
-        full_args.extend(args);
-        Command::new("docker").args(&full_args).output()?
+    let mut command = if use_v2 {
+        let mut docker = Command::new("docker");
+        docker.arg("compose");
+        docker
     } else {
-        let mut v1_args = vec!["-f", compose_file];
-        v1_args.extend(args);
-        Command::new("docker-compose").args(&v1_args).output()?
+        Command::new("docker-compose")
     };
-
-    if !output.status.success() {
-        return Err(anyhow::anyhow!(
-            "Docker compose command failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    // Inherit the terminal so logs --follow streams without buffering.
+    let status = command.args(["-f", compose_file]).args(args).status()?;
+    if !status.success() {
+        anyhow::bail!("Docker compose command failed: {status}");
     }
-
-    print!("{}", String::from_utf8_lossy(&output.stdout));
     Ok(())
-}
-
-fn execute_docker_compose_str(args: &[String]) -> Result<()> {
-    let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    execute_docker_compose(&str_args)
 }
 
 /// Check if a container's image has changed compared to the local image
@@ -607,26 +441,16 @@ fn check_container_image_changed(container_name: &str) -> Result<bool> {
         },
     };
 
-    // Determine the image name from container name
     let image_name = if container_name == "aether-timescaledb" {
-        "timescale/timescaledb:2.25.2-pg17".to_string()
-    } else if [
-        "aether-io",
-        "aether-automation",
-        "aether-history",
-        "aether-api",
-        "aether-uplink",
-        "aether-alarm",
-    ]
-    .contains(&container_name)
-    {
-        "aetherems:latest".to_string()
+        "timescale/timescaledb:2.25.2-pg17"
+    } else if CORE_DOCKER_SERVICES.contains(&container_name) {
+        "aetherems:latest"
     } else {
-        return Ok(false); // Unknown container, assume no change
+        return Ok(false);
     };
 
     let local_image_output = Command::new("docker")
-        .args(["image", "inspect", "--format={{.Id}}", &image_name])
+        .args(["image", "inspect", "--format={{.Id}}", image_name])
         .output()?;
 
     if !local_image_output.status.success() {
@@ -698,6 +522,40 @@ mod tests {
     }
 
     #[test]
+    fn smart_refresh_checks_each_selected_container() -> Result<()> {
+        let mut inspected = Vec::new();
+        let changes = prepare_smart_refresh(
+            &["aether-io".into(), "aether-api".into()],
+            false,
+            |_| anyhow::bail!("unexpected pull"),
+            |name| {
+                inspected.push(name.to_owned());
+                Ok(name == "aether-api")
+            },
+        )?;
+        assert_eq!(inspected, ["aether-io", "aether-api"]);
+        assert_eq!(changes, ["aether-api"]);
+        Ok(())
+    }
+
+    #[test]
+    fn smart_refresh_with_no_targets_probes_only_core_services() -> Result<()> {
+        let mut inspected = Vec::new();
+        let changed = prepare_smart_refresh(
+            &[],
+            false,
+            |_| anyhow::bail!("unexpected pull"),
+            |name| {
+                inspected.push(name.to_owned());
+                Ok(false)
+            },
+        )?;
+        assert_eq!(inspected, CORE_DOCKER_SERVICES);
+        assert!(changed.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn smart_refresh_pulls_before_detecting_image_changes() {
         let events = RefCell::new(Vec::new());
         let changes = prepare_smart_refresh(
@@ -716,7 +574,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(changes.services_changed);
+        assert_eq!(changes, ["aether-io"]);
         assert_eq!(
             events.into_inner(),
             vec!["compose:pull aether-io", "inspect:aether-io"]
@@ -856,20 +714,18 @@ mod tests {
     }
 
     #[test]
-    fn test_service_commands_start_default() {
-        let cmd = ServiceCommands::Start { services: vec![] };
-        match cmd {
-            ServiceCommands::Start { services } => {
-                assert!(services.is_empty());
-            },
-            _ => panic!("Expected Start command"),
-        }
+    fn test_service_commands_start_default() -> Result<()> {
+        assert!(matches!(
+            ServiceCli::try_parse_from(["services", "start"])?.command,
+            ServiceCommands::Start { services } if services.is_empty()
+        ));
+        Ok(())
     }
 
     #[test]
     fn optional_extensions_are_never_implicit_refresh_targets() {
-        assert!(!extension_is_targeted(&[], "timescaledb"));
-        assert!(extension_is_targeted(
+        assert!(!service_is_targeted(&[], "timescaledb"));
+        assert!(service_is_targeted(
             &["timescaledb".to_string()],
             "timescaledb"
         ));
@@ -882,56 +738,30 @@ mod tests {
     }
 
     #[test]
-    fn test_service_commands_logs_defaults() {
-        let cmd = ServiceCommands::Logs {
-            service: "aether-io".to_string(),
-            follow: false,
-            tail: "100".to_string(),
-        };
-        match cmd {
-            ServiceCommands::Logs {
-                service,
-                follow,
-                tail,
-            } => {
-                assert_eq!(service, "aether-io");
-                assert!(!follow);
-                assert_eq!(tail, "100");
-            },
-            _ => panic!("Expected Logs command"),
-        }
+    fn test_service_commands_logs_defaults() -> Result<()> {
+        assert!(matches!(
+            ServiceCli::try_parse_from(["services", "logs", "aether-io"])?.command,
+            ServiceCommands::Logs { service, follow: false, tail } if service == "aether-io" && tail == "100"
+        ));
+        Ok(())
     }
 
     #[test]
-    fn test_service_commands_refresh_smart_mode() {
-        let cmd = ServiceCommands::Refresh {
-            services: vec![],
-            pull: true,
-            smart: true,
-        };
-        match cmd {
-            ServiceCommands::Refresh {
-                services,
-                pull,
-                smart,
-            } => {
-                assert!(services.is_empty());
-                assert!(pull);
-                assert!(smart);
-            },
-            _ => panic!("Expected Refresh command"),
-        }
+    fn test_service_commands_refresh_smart_mode() -> Result<()> {
+        assert!(matches!(
+            ServiceCli::try_parse_from(["services", "refresh", "--pull", "--smart"])?.command,
+            ServiceCommands::Refresh { services, pull: true, smart: true } if services.is_empty()
+        ));
+        Ok(())
     }
 
     #[test]
-    fn test_service_commands_clean_with_volumes() {
-        let cmd = ServiceCommands::Clean { volumes: true };
-        match cmd {
-            ServiceCommands::Clean { volumes } => {
-                assert!(volumes);
-            },
-            _ => panic!("Expected Clean command"),
-        }
+    fn test_service_commands_clean_with_volumes() -> Result<()> {
+        assert!(matches!(
+            ServiceCli::try_parse_from(["services", "clean", "--volumes"])?.command,
+            ServiceCommands::Clean { volumes: true }
+        ));
+        Ok(())
     }
 
     #[test]

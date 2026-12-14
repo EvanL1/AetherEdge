@@ -1,47 +1,13 @@
-//! DL/T 645-2007 Protocol Adapter
+//! DL/T 645-2007 read-only meter adapter.
 //!
-//! This module implements the DL/T 645-2007 protocol for reading data from
-//! intelligent electricity meters. The protocol is widely used in China for
-//! meter data collection.
-//!
-//! # Protocol Overview
-//!
-//! - Frame format: 68H + Address(6B) + 68H + Control + Length + Data + CS + 16H
-//! - Data encoding: Each byte in data field is XOR'd with 0x33
-//! - Address format: 12-digit BCD (reversed byte order)
-//! - Data identifier: 4-byte DI code
-//!
-//! # Supported Operations
-//!
-//! - Read data (telemetry): Positive active energy, voltage, current, power, etc.
-//! - Control/Adjustment: Not supported (read-only protocol)
+//! A frame contains 68H, six address bytes, 68H, control, length, data,
+//! checksum and 16H. The data field uses a wrapping +0x33 byte offset.
 
-use std::sync::Arc;
-use std::time::Duration;
+mod channel;
 
-use aether_config::io::MAX_CHANNEL_TIMING_MS;
-use aether_core::PointType;
-use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::time::timeout;
-use tokio_serial::{DataBits, Parity, SerialPortBuilderExt, SerialStream, StopBits};
-use tracing::{debug, info, warn};
+pub use channel::{Dl645Channel, Dl645ChannelConfig, Dl645ChannelParamsConfig, Dl645Transport};
 
-use crate::protocols::ChannelRuntime;
-use crate::protocols::core::data::{DataBatch, DataPoint};
-use crate::protocols::core::diagnostics::AtomicDiagnostics;
 use crate::protocols::core::error::{GatewayError, Result};
-use crate::protocols::core::logging::{
-    ChannelLogConfig, ChannelLogHandler, ErrorContext, LogContext,
-};
-use crate::protocols::core::metadata::{DriverMetadata, HasMetadata};
-use crate::protocols::core::{ConnectionState, Diagnostics, PointFailure, PollResult};
-
-// ============================================================================
-// Constants
-// ============================================================================
 
 /// Frame start/end markers
 const FRAME_START: u8 = 0x68;
@@ -52,94 +18,30 @@ const CTRL_READ_DATA: u8 = 0x11; // Read data request
 const CTRL_READ_DATA_RESP: u8 = 0x91; // Normal response
 const CTRL_READ_DATA_ERR: u8 = 0xD1; // Error response
 
-/// Data encoding offset (XOR value)
+/// Wrapping addition on transmit, subtraction on receive.
 const DATA_OFFSET: u8 = 0x33;
 
 /// Broadcast address (for single-meter scenarios)
 const BROADCAST_ADDR: [u8; 6] = [0xAA; 6];
 
-/// Default timeouts
-const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5000;
-const DEFAULT_IO_TIMEOUT_MS: u64 = 3000;
-const DEFAULT_RETRY_COUNT: u32 = 2;
-const DEFAULT_FRAME_DELAY_MS: u64 = 200;
-
-/// Maximum frame size
-const MAX_FRAME_SIZE: usize = 256;
-
-/// Default serial port settings (DL/T 645-2007 standard)
-const DEFAULT_DATA_BITS: u8 = 8;
-const DEFAULT_STOP_BITS: u8 = 1;
-const DEFAULT_PARITY: &str = "even"; // DL/T 645 standard requires even parity
-
-// ============================================================================
-// Standard Data Points (hardcoded points)
-// ============================================================================
-
-/// Standard data points for DL/T 645-2007 protocol.
-///
-/// Fixed mapping: each DI code maps to a fixed point_id (1-11).
-/// No configuration needed - all 11 standard points are always polled.
-///
-/// Format: (DI code, fixed point_id, name, data format)
-const STANDARD_POINTS: &[(u32, u32, &str, DataFormat)] = &[
-    // Energy
-    (
-        0x0001_0000,
-        1,
-        "Total positive active energy",
-        DataFormat::Energy,
-    ),
-    (
-        0x0002_0000,
-        2,
-        "Total reverse active energy",
-        DataFormat::Energy,
-    ),
-    // Voltage
-    (0x0201_0100, 3, "Phase A voltage", DataFormat::Voltage),
-    (0x0201_0200, 4, "Phase B voltage", DataFormat::Voltage),
-    (0x0201_0300, 5, "Phase C voltage", DataFormat::Voltage),
-    // Current
-    (0x0202_0100, 6, "Phase A current", DataFormat::Current),
-    (0x0202_0200, 7, "Phase B current", DataFormat::Current),
-    (0x0202_0300, 8, "Phase C current", DataFormat::Current),
-    // Power
-    (0x0203_0000, 9, "Total active power", DataFormat::Power),
-    (0x0204_0000, 10, "Total reactive power", DataFormat::Power),
-    // Power Factor
-    (
-        0x0206_0000,
-        11,
-        "Total power factor",
-        DataFormat::PowerFactor,
-    ),
+/// Fixed (data identifier, point ID) pairs in polling order.
+const STANDARD_POINTS: &[(u32, u32)] = &[
+    (0x0001_0000, 1), // Positive active energy
+    (0x0002_0000, 2), // Reverse active energy
+    (0x0201_0100, 3), // Phase A/B/C voltage
+    (0x0201_0200, 4),
+    (0x0201_0300, 5),
+    (0x0202_0100, 6), // Phase A/B/C current
+    (0x0202_0200, 7),
+    (0x0202_0300, 8),
+    (0x0203_0000, 9),  // Active power
+    (0x0204_0000, 10), // Reactive power
+    (0x0206_0000, 11), // Power factor
 ];
 
-/// Create failure entries for all standard points with the same error message.
-fn fail_all_standard_points(msg: &str) -> Vec<PointFailure> {
-    STANDARD_POINTS
-        .iter()
-        .map(|(_, point_id, _, _)| PointFailure::with_error(*point_id, msg.to_string()))
-        .collect()
-}
-
-// ============================================================================
-// Address Types
-// ============================================================================
-
-/// 12-digit BCD meter address.
-///
-/// The meter address is a 12-digit number encoded as 6 bytes in BCD format.
-/// In the frame, the address is transmitted in reversed byte order (LSB first).
-///
-/// # Example
-///
-/// Address `123456789012` is encoded as bytes `[0x12, 0x90, 0x78, 0x56, 0x34, 0x12]`
-/// and transmitted as `[0x12, 0x34, 0x56, 0x78, 0x90, 0x12]` (reversed).
+/// Twelve BCD digits, most significant byte first in memory and last on the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeterAddress {
-    /// 6 bytes in BCD format (high byte first, as logical representation)
     bytes: [u8; 6],
 }
 
@@ -157,23 +59,20 @@ impl MeterAddress {
             )));
         }
 
-        if !s.chars().all(|c| c.is_ascii_digit()) {
+        if !s.bytes().all(|c| c.is_ascii_digit()) {
             return Err(GatewayError::Config(
                 "Meter address must contain only digits".into(),
             ));
         }
 
         let mut bytes = [0u8; 6];
-        for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-            let high = chunk[0] - b'0';
-            let low = chunk[1] - b'0';
-            bytes[i] = (high << 4) | low;
+        for (byte, pair) in bytes.iter_mut().zip(s.as_bytes().chunks_exact(2)) {
+            *byte = ((pair[0] - b'0') << 4) | (pair[1] - b'0');
         }
-
         Ok(Self { bytes })
     }
 
-    /// Create a broadcast address (0xAAAAAAAAAAAAAA).
+    /// Create a broadcast address (0xAAAAAAAAAAAA).
     #[must_use]
     pub fn broadcast() -> Self {
         Self {
@@ -184,25 +83,20 @@ impl MeterAddress {
     /// Convert to bytes for transmission (reversed byte order).
     #[must_use]
     pub fn to_wire_bytes(&self) -> [u8; 6] {
-        let mut wire = [0u8; 6];
-        for (i, &b) in self.bytes.iter().rev().enumerate() {
-            wire[i] = b;
-        }
+        let mut wire = self.bytes;
+        wire.reverse();
         wire
     }
 
     /// Parse from wire bytes (reversed byte order).
     pub fn from_wire_bytes(wire: &[u8]) -> Result<Self> {
-        if wire.len() != 6 {
-            return Err(GatewayError::Protocol(format!(
+        let mut bytes: [u8; 6] = wire.try_into().map_err(|_| {
+            GatewayError::Protocol(format!(
                 "Expected 6 bytes for meter address, got {}",
                 wire.len()
-            )));
-        }
-        let mut bytes = [0u8; 6];
-        for (i, &b) in wire.iter().rev().enumerate() {
-            bytes[i] = b;
-        }
+            ))
+        })?;
+        bytes.reverse();
         Ok(Self { bytes })
     }
 }
@@ -217,15 +111,7 @@ impl std::fmt::Display for MeterAddress {
     }
 }
 
-/// 4-byte Data Identifier (DI).
-///
-/// The data identifier specifies which data item to read from the meter.
-/// Common DI codes are defined in the DL/T 645-2007 standard.
-///
-/// # Format
-///
-/// DI is specified as 4 bytes: DI3-DI2-DI1-DI0 (e.g., `00010000` for total
-/// positive active energy).
+/// Four-byte data identifier in wire order (DI0 through DI3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataIdentifier {
     /// DI bytes in order: [DI0, DI1, DI2, DI3]
@@ -242,15 +128,15 @@ impl DataIdentifier {
             )));
         }
 
-        let mut bytes = [0u8; 4];
-        for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-            let high = hex_char_to_nibble(chunk[0])?;
-            let low = hex_char_to_nibble(chunk[1])?;
-            // DI3-DI2-DI1-DI0 in string, store as [DI0, DI1, DI2, DI3] for wire order
-            bytes[3 - i] = (high << 4) | low;
+        if let Some(byte) = s.bytes().find(|b| !b.is_ascii_hexdigit()) {
+            return Err(GatewayError::Config(format!(
+                "Invalid hex character: {}",
+                char::from(byte)
+            )));
         }
-
-        Ok(Self { bytes })
+        u32::from_str_radix(s, 16)
+            .map(Self::from_u32)
+            .map_err(|error| GatewayError::Config(error.to_string()))
     }
 
     /// Create from raw bytes [DI0, DI1, DI2, DI3].
@@ -259,20 +145,9 @@ impl DataIdentifier {
         Self { bytes }
     }
 
-    /// Create from u32 value (e.g., 0x00010000 for total positive active energy).
-    ///
-    /// The u32 is interpreted as DI3-DI2-DI1-DI0 (big-endian) and stored as
-    /// [DI0, DI1, DI2, DI3] for wire transmission.
     #[must_use]
     pub fn from_u32(value: u32) -> Self {
-        Self {
-            bytes: [
-                (value & 0xFF) as u8,
-                ((value >> 8) & 0xFF) as u8,
-                ((value >> 16) & 0xFF) as u8,
-                ((value >> 24) & 0xFF) as u8,
-            ],
-        }
+        Self::from_bytes(value.to_le_bytes())
     }
 
     /// Get bytes for wire transmission (already in correct order).
@@ -284,46 +159,22 @@ impl DataIdentifier {
     /// Get the DI as hex string (DI3-DI2-DI1-DI0).
     #[must_use]
     pub fn to_hex_string(&self) -> String {
-        format!(
-            "{:02X}{:02X}{:02X}{:02X}",
-            self.bytes[3], self.bytes[2], self.bytes[1], self.bytes[0]
-        )
+        self.to_string()
     }
 }
 
 impl std::fmt::Display for DataIdentifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_hex_string())
+        write!(f, "{:08X}", u32::from_le_bytes(self.bytes))
     }
 }
 
-/// Helper function to convert hex character to nibble value.
-fn hex_char_to_nibble(c: u8) -> Result<u8> {
-    match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'A'..=b'F' => Ok(c - b'A' + 10),
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        _ => Err(GatewayError::Config(format!(
-            "Invalid hex character: {}",
-            char::from(c)
-        ))),
-    }
+fn encode_data(bytes: [u8; 4]) -> [u8; 4] {
+    bytes.map(|b| b.wrapping_add(DATA_OFFSET))
 }
 
-// It only contains di_code (u32), as meter_address is a channel-level parameter.
-
-// ============================================================================
-// Frame Encoding/Decoding
-// ============================================================================
-
-/// Encode data bytes with +0x33 offset.
-fn encode_data(data: &[u8]) -> Vec<u8> {
-    data.iter().map(|b| b.wrapping_add(DATA_OFFSET)).collect()
-}
-
-/// Decode data bytes with -0x33 offset.
-fn decode_data(data: &[u8]) -> Vec<u8> {
-    data.iter().map(|b| b.wrapping_sub(DATA_OFFSET)).collect()
+fn decode_data(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().map(|b| b.wrapping_sub(DATA_OFFSET)).collect()
 }
 
 /// Calculate checksum (sum of all bytes from first 0x68 to before CS).
@@ -331,46 +182,15 @@ fn calculate_checksum(frame: &[u8]) -> u8 {
     frame.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
 }
 
-/// Build a read data request frame.
-///
-/// Frame format:
-/// - 68H (1 byte)
-/// - Address (6 bytes, reversed)
-/// - 68H (1 byte)
-/// - Control code (1 byte)
-/// - Data length (1 byte)
-/// - Data identifier (4 bytes, encoded)
-/// - Checksum (1 byte)
-/// - 16H (1 byte)
+/// Build a read request for one data identifier.
 pub fn encode_read_request(meter_addr: &MeterAddress, data_id: &DataIdentifier) -> Vec<u8> {
     let mut frame = Vec::with_capacity(16);
-
-    // Start marker
     frame.push(FRAME_START);
-
-    // Meter address (6 bytes, reversed)
     frame.extend_from_slice(&meter_addr.to_wire_bytes());
-
-    // Second start marker
-    frame.push(FRAME_START);
-
-    // Control code (read data)
-    frame.push(CTRL_READ_DATA);
-
-    // Data length (4 bytes for DI)
-    frame.push(4);
-
-    // Data identifier (encoded with +0x33)
-    let di_bytes = data_id.to_wire_bytes();
-    frame.extend_from_slice(&encode_data(&di_bytes));
-
-    // Calculate checksum (from first 0x68 to before CS)
-    let cs = calculate_checksum(&frame);
-    frame.push(cs);
-
-    // End marker
+    frame.extend_from_slice(&[FRAME_START, CTRL_READ_DATA, 4]);
+    frame.extend_from_slice(&encode_data(data_id.to_wire_bytes()));
+    frame.push(calculate_checksum(&frame));
     frame.push(FRAME_END);
-
     frame
 }
 
@@ -416,7 +236,6 @@ impl std::fmt::Display for Dl645Error {
 ///
 /// Returns the parsed response or an error description.
 pub fn decode_response(frame: &[u8]) -> Result<Dl645Response> {
-    // Minimum frame length: 68 + 6 + 68 + C + L + 4(DI) + CS + 16 = 14 bytes + data
     if frame.len() < 14 {
         return Err(GatewayError::Protocol(format!(
             "Frame too short: {} bytes",
@@ -429,13 +248,12 @@ pub fn decode_response(frame: &[u8]) -> Result<Dl645Response> {
         return Err(GatewayError::Protocol("Invalid frame start markers".into()));
     }
 
-    let frame_end_idx = frame.len() - 1;
-    if frame[frame_end_idx] != FRAME_END {
+    if frame.last() != Some(&FRAME_END) {
         return Err(GatewayError::Protocol("Invalid frame end marker".into()));
     }
 
     // Verify checksum
-    let cs_idx = frame_end_idx - 1;
+    let cs_idx = frame.len() - 2;
     let expected_cs = calculate_checksum(&frame[..cs_idx]);
     if frame[cs_idx] != expected_cs {
         return Err(GatewayError::Protocol(format!(
@@ -444,15 +262,7 @@ pub fn decode_response(frame: &[u8]) -> Result<Dl645Response> {
         )));
     }
 
-    // Parse meter address (bytes 1-6, reversed)
-    let meter_addr = MeterAddress::from_wire_bytes(&frame[1..7])?;
-
-    // Parse control code
-    let ctrl = frame[8];
-    let data_len = frame[9] as usize;
-
-    // Verify data length
-    let expected_len = 10 + data_len + 2; // header + data + CS + end
+    let expected_len = 12 + usize::from(frame[9]);
     if frame.len() != expected_len {
         return Err(GatewayError::Protocol(format!(
             "Frame length mismatch: expected {}, got {}",
@@ -461,62 +271,34 @@ pub fn decode_response(frame: &[u8]) -> Result<Dl645Response> {
         )));
     }
 
-    // Check for error response
-    if ctrl == CTRL_READ_DATA_ERR {
-        // Error response: data[0] contains error code
-        if data_len > 0 {
-            let error_code = frame[10].wrapping_sub(DATA_OFFSET);
-            let error = match error_code {
+    let payload = &frame[10..cs_idx];
+    match frame[8] {
+        CTRL_READ_DATA_RESP => {
+            let (di, data) = payload
+                .split_first_chunk::<4>()
+                .ok_or_else(|| GatewayError::Protocol("Response data too short for DI".into()))?;
+            Ok(Dl645Response {
+                meter_addr: MeterAddress::from_wire_bytes(&frame[1..7])?,
+                data_id: DataIdentifier::from_bytes(di.map(|b| b.wrapping_sub(DATA_OFFSET))),
+                data: decode_data(data),
+            })
+        },
+        CTRL_READ_DATA_ERR => {
+            // The minimum frame and declared length checks guarantee two payload bytes.
+            let error = match payload[0].wrapping_sub(DATA_OFFSET) {
                 0x01 => Dl645Error::NoData,
                 0x02 => Dl645Error::DateError,
                 0x04 => Dl645Error::NoPermission,
                 0x08 => Dl645Error::FrameError,
                 _ => Dl645Error::OtherError,
             };
-            return Err(GatewayError::Protocol(format!("Meter error: {}", error)));
-        }
-        return Err(GatewayError::Protocol(
-            "Meter returned error without code".into(),
-        ));
+            Err(GatewayError::Protocol(format!("Meter error: {error}")))
+        },
+        ctrl => Err(GatewayError::Protocol(format!(
+            "Unexpected control code: {ctrl:02X}"
+        ))),
     }
-
-    // Verify normal response control code
-    if ctrl != CTRL_READ_DATA_RESP {
-        return Err(GatewayError::Protocol(format!(
-            "Unexpected control code: {:02X}",
-            ctrl
-        )));
-    }
-
-    // Decode data (remove +0x33 encoding)
-    let encoded_data = &frame[10..10 + data_len];
-    let decoded_data = decode_data(encoded_data);
-
-    // First 4 bytes are DI echo
-    if decoded_data.len() < 4 {
-        return Err(GatewayError::Protocol(
-            "Response data too short for DI".into(),
-        ));
-    }
-
-    let di_bytes: [u8; 4] = decoded_data[0..4]
-        .try_into()
-        .map_err(|_| GatewayError::Protocol("Failed to extract DI bytes".into()))?;
-    let data_id = DataIdentifier::from_bytes(di_bytes);
-
-    // Remaining bytes are actual data
-    let data = decoded_data[4..].to_vec();
-
-    Ok(Dl645Response {
-        meter_addr,
-        data_id,
-        data,
-    })
 }
-
-// ============================================================================
-// Data Parsing
-// ============================================================================
 
 /// Data format specification for a data item.
 #[derive(Debug, Clone, Copy)]
@@ -542,140 +324,86 @@ impl DataFormat {
         Self::from_di_code(u32::from_le_bytes(di.bytes))
     }
 
-    /// Get the format based on DI code (u32).
-    ///
-    /// Uses the high-order bytes to determine data type:
-    /// - 0x0001, 0x0002: Energy (kWh)
-    /// - 0x0201: Voltage (V)
-    /// - 0x0202: Current (A)
-    /// - 0x0203, 0x0204: Power (kW/kVar)
-    /// - 0x0206: Power Factor
+    /// The high word identifies the quantity independently of phase and tariff.
     #[must_use]
     pub fn from_di_code(di_code: u32) -> Self {
-        // Extract the high 16 bits for type classification
-        let high_word = (di_code >> 16) & 0xFFFF;
-        match high_word {
-            0x0001 | 0x0002 => Self::Energy, // Energy
-            0x0201 => Self::Voltage,         // Voltage
-            0x0202 => Self::Current,         // Current
-            0x0203..=0x0205 => Self::Power,  // Power
-            0x0206 => Self::PowerFactor,     // Power factor
-            0x0207 => Self::PowerFactor,     // Also power factor related
+        match di_code >> 16 {
+            0x0001 | 0x0002 => Self::Energy,
+            0x0201 => Self::Voltage,
+            0x0202 => Self::Current,
+            0x0203..=0x0205 => Self::Power,
+            0x0206 | 0x0207 => Self::PowerFactor,
             _ => Self::Raw,
         }
     }
 }
 
-/// Parse BCD-encoded data bytes to f64 value.
-///
-/// BCD format: each nibble represents a digit (0-9).
-/// Data is transmitted LSB first.
+/// Decode little-endian BCD. Keep whole and fractional parts separate so
+/// rounding and signed zero match the meter's existing point values.
 pub fn parse_bcd_data(data: &[u8], format: DataFormat) -> Result<f64> {
-    match format {
-        DataFormat::Energy => parse_energy(data),
-        DataFormat::Voltage => parse_voltage(data),
-        DataFormat::Current => parse_current(data),
-        DataFormat::Power => parse_power(data),
-        DataFormat::PowerFactor => parse_power_factor(data),
-        DataFormat::Raw => {
-            // Return first byte as value
-            Ok(data.first().copied().unwrap_or(0) as f64)
+    use DataFormat::*;
+    let short = |name: &str| GatewayError::Protocol(format!("Insufficient data for {name}"));
+    let bcd = bcd_to_u32;
+    let (whole, fraction, scale, negative) = match format {
+        Energy => {
+            let &[a, b, c, d, ..] = data else {
+                return Err(short("energy"));
+            };
+            (
+                bcd(b) + bcd(c) * 100 + bcd(d) * 10_000,
+                bcd(a),
+                100.0,
+                false,
+            )
         },
-    }
-}
-
-/// Parse energy value: XXXXXX.XX kWh (4 bytes)
-fn parse_energy(data: &[u8]) -> Result<f64> {
-    if data.len() < 4 {
-        return Err(GatewayError::Protocol(
-            "Insufficient data for energy".into(),
-        ));
-    }
-
-    // BCD: [XX.XX] [XX.00] [00.XX] [XX.00] (LSB first)
-    // Bytes: data[0]=decimal part, data[1..3]=integer part
-    let decimal = bcd_to_u32(data[0]);
-    let integer = bcd_to_u32(data[1]) + bcd_to_u32(data[2]) * 100 + bcd_to_u32(data[3]) * 10000;
-
-    Ok(f64::from(integer) + f64::from(decimal) / 100.0)
-}
-
-/// Parse voltage value: XXX.X V (2 bytes)
-fn parse_voltage(data: &[u8]) -> Result<f64> {
-    if data.len() < 2 {
-        return Err(GatewayError::Protocol(
-            "Insufficient data for voltage".into(),
-        ));
-    }
-
-    let decimal = bcd_to_u32(data[0] & 0x0F);
-    let integer =
-        bcd_to_u32(data[0] >> 4) + bcd_to_u32(data[1] & 0x0F) * 10 + bcd_to_u32(data[1] >> 4) * 100;
-
-    Ok(f64::from(integer) + f64::from(decimal) / 10.0)
-}
-
-/// Parse current value: XXX.XXX A (3 bytes)
-fn parse_current(data: &[u8]) -> Result<f64> {
-    if data.len() < 3 {
-        return Err(GatewayError::Protocol(
-            "Insufficient data for current".into(),
-        ));
-    }
-
-    let d1 = bcd_to_u32(data[0] & 0x0F);
-    let d2 = bcd_to_u32(data[0] >> 4);
-    let d3 = bcd_to_u32(data[1] & 0x0F);
-    let integer =
-        bcd_to_u32(data[1] >> 4) + bcd_to_u32(data[2] & 0x0F) * 10 + bcd_to_u32(data[2] >> 4) * 100;
-
-    let decimal = d3 * 100 + d2 * 10 + d1;
-    Ok(f64::from(integer) + f64::from(decimal) / 1000.0)
-}
-
-/// Parse power value: XX.XXXX kW (3 bytes, can be negative)
-fn parse_power(data: &[u8]) -> Result<f64> {
-    if data.len() < 3 {
-        return Err(GatewayError::Protocol("Insufficient data for power".into()));
-    }
-
-    // Sign is in the highest bit of the last byte
-    let is_negative = (data[2] & 0x80) != 0;
-    let last_byte = data[2] & 0x7F;
-
-    let d1 = bcd_to_u32(data[0] & 0x0F);
-    let d2 = bcd_to_u32(data[0] >> 4);
-    let d3 = bcd_to_u32(data[1] & 0x0F);
-    let d4 = bcd_to_u32(data[1] >> 4);
-    let integer = bcd_to_u32(last_byte & 0x0F) + bcd_to_u32(last_byte >> 4) * 10;
-
-    let decimal = d4 * 1000 + d3 * 100 + d2 * 10 + d1;
-    let value = f64::from(integer) + f64::from(decimal) / 10000.0;
-
-    Ok(if is_negative { -value } else { value })
-}
-
-/// Parse power factor: X.XXX (2 bytes, can be negative)
-fn parse_power_factor(data: &[u8]) -> Result<f64> {
-    if data.len() < 2 {
-        return Err(GatewayError::Protocol(
-            "Insufficient data for power factor".into(),
-        ));
-    }
-
-    // Sign is in the highest bit
-    let is_negative = (data[1] & 0x80) != 0;
-    let last_byte = data[1] & 0x7F;
-
-    let d1 = bcd_to_u32(data[0] & 0x0F);
-    let d2 = bcd_to_u32(data[0] >> 4);
-    let d3 = bcd_to_u32(last_byte & 0x0F);
-    let integer = bcd_to_u32(last_byte >> 4);
-
-    let decimal = d3 * 100 + d2 * 10 + d1;
-    let value = f64::from(integer) + f64::from(decimal) / 1000.0;
-
-    Ok(if is_negative { -value } else { value })
+        Voltage => {
+            let &[a, b, ..] = data else {
+                return Err(short("voltage"));
+            };
+            (
+                u32::from(a >> 4) + bcd(b) * 10,
+                u32::from(a & 15),
+                10.0,
+                false,
+            )
+        },
+        Current => {
+            let &[a, b, c, ..] = data else {
+                return Err(short("current"));
+            };
+            (
+                u32::from(b >> 4) + bcd(c) * 10,
+                bcd(a) + u32::from(b & 15) * 100,
+                1_000.0,
+                false,
+            )
+        },
+        Power => {
+            let &[a, b, c, ..] = data else {
+                return Err(short("power"));
+            };
+            (
+                bcd(c & 0x7f),
+                bcd(a) + bcd(b) * 100,
+                10_000.0,
+                c & 0x80 != 0,
+            )
+        },
+        PowerFactor => {
+            let &[a, b, ..] = data else {
+                return Err(short("power factor"));
+            };
+            (
+                u32::from((b & 0x7f) >> 4),
+                bcd(a) + u32::from(b & 15) * 100,
+                1_000.0,
+                b & 0x80 != 0,
+            )
+        },
+        Raw => return Ok(f64::from(data.first().copied().unwrap_or(0))),
+    };
+    let value = f64::from(whole) + f64::from(fraction) / scale;
+    Ok(if negative { -value } else { value })
 }
 
 /// Convert a BCD byte to u32 (treats each nibble as a decimal digit).
@@ -683,764 +411,44 @@ fn bcd_to_u32(bcd: u8) -> u32 {
     u32::from((bcd >> 4) * 10 + (bcd & 0x0F))
 }
 
-// ============================================================================
-// Transport Layer
-// ============================================================================
-
-/// Transport wrapper for DL/T 645 communication.
-///
-/// Supports both TCP (via gateway) and Serial (direct connection) transports.
-pub enum Dl645Transport {
-    /// TCP connection (typically through RS485-to-TCP gateway)
-    Tcp(TcpStream),
-    /// Serial connection (direct RS485/RS232)
-    Serial(SerialStream),
-}
-
-impl Dl645Transport {
-    /// Create a new TCP transport.
-    pub async fn connect_tcp(host: &str, port: u16, timeout_ms: u64) -> Result<Self> {
-        let addr = format!("{}:{}", host, port);
-        let stream = timeout(Duration::from_millis(timeout_ms), TcpStream::connect(&addr))
-            .await
-            .map_err(|_| GatewayError::Connection(format!("Connection timeout to {}", addr)))?
-            .map_err(|e| {
-                GatewayError::Connection(format!("Failed to connect to {}: {}", addr, e))
-            })?;
-
-        // Disable Nagle's algorithm for low-latency
-        stream.set_nodelay(true).ok();
-
-        Ok(Self::Tcp(stream))
-    }
-
-    /// Create a new Serial transport.
-    pub fn connect_serial(config: &Dl645ChannelConfig) -> Result<Self> {
-        let device = config
-            .device
-            .as_ref()
-            .ok_or_else(|| GatewayError::Config("Serial device not specified".into()))?;
-
-        let parity = match config.parity.as_str() {
-            "none" => Parity::None,
-            "even" => Parity::Even,
-            "odd" => Parity::Odd,
-            _ => {
-                return Err(GatewayError::Config(format!(
-                    "Invalid parity: {}",
-                    config.parity
-                )));
-            },
-        };
-
-        let data_bits = match config.data_bits {
-            5 => DataBits::Five,
-            6 => DataBits::Six,
-            7 => DataBits::Seven,
-            8 => DataBits::Eight,
-            _ => {
-                return Err(GatewayError::Config(format!(
-                    "Invalid data bits: {}",
-                    config.data_bits
-                )));
-            },
-        };
-
-        let stop_bits = match config.stop_bits {
-            1 => StopBits::One,
-            2 => StopBits::Two,
-            _ => {
-                return Err(GatewayError::Config(format!(
-                    "Invalid stop bits: {}",
-                    config.stop_bits
-                )));
-            },
-        };
-
-        let port = tokio_serial::new(device, config.baud_rate)
-            .parity(parity)
-            .data_bits(data_bits)
-            .stop_bits(stop_bits)
-            .open_native_async()
-            .map_err(|e| {
-                GatewayError::Connection(format!("Failed to open serial port {}: {}", device, e))
-            })?;
-
-        Ok(Self::Serial(port))
-    }
-
-    /// Send a frame and receive the response (unified interface).
-    pub async fn transact(&mut self, frame: &[u8], timeout_ms: u64) -> Result<Vec<u8>> {
-        match self {
-            Self::Tcp(stream) => {
-                transact_stream(stream, frame, timeout_ms, "Connection closed by remote").await
-            },
-            Self::Serial(stream) => {
-                transact_stream(stream, frame, timeout_ms, "Serial port closed").await
-            },
-        }
-    }
-
-    /// Close the transport.
-    pub async fn close(&mut self) -> Result<()> {
-        match self {
-            Self::Tcp(stream) => {
-                stream.shutdown().await.ok();
-                Ok(())
-            },
-            Self::Serial(_) => {
-                // SerialStream is closed when dropped
-                Ok(())
-            },
-        }
-    }
-}
-
-/// Send frame and receive response over any async stream.
-async fn transact_stream<T: AsyncReadExt + AsyncWriteExt + Unpin>(
-    stream: &mut T,
-    frame: &[u8],
-    timeout_ms: u64,
-    closed_msg: &str,
-) -> Result<Vec<u8>> {
-    timeout(Duration::from_millis(timeout_ms), stream.write_all(frame))
-        .await
-        .map_err(|_| GatewayError::WriteTimeout)?
-        .map_err(GatewayError::Io)?;
-    receive_frame(stream, timeout_ms, closed_msg).await
-}
-
-/// Common frame receiving logic for both TCP and Serial transports.
-async fn receive_frame<T: AsyncReadExt + Unpin>(
-    stream: &mut T,
-    timeout_ms: u64,
-    closed_msg: &str,
-) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; MAX_FRAME_SIZE];
-    let mut total_read = 0;
-
-    // Read until we have a complete frame
-    loop {
-        let n = timeout(
-            Duration::from_millis(timeout_ms),
-            stream.read(&mut buf[total_read..]),
-        )
-        .await
-        .map_err(|_| GatewayError::ReadTimeout)?
-        .map_err(GatewayError::Io)?;
-
-        if n == 0 {
-            return Err(GatewayError::Connection(closed_msg.into()));
-        }
-
-        total_read += n;
-
-        // Check if we have a complete frame (minimum 14 bytes)
-        if total_read >= 14 {
-            // Find frame start marker (0x68)
-            let start_idx = buf[..total_read].iter().position(|&b| b == FRAME_START);
-            if let Some(start) = start_idx {
-                // Check if we have the data length byte (offset 9 from start)
-                if total_read > start + 9 {
-                    let data_len = buf[start + 9] as usize;
-                    let expected_len = 10 + data_len + 2; // header + data + CS + end
-
-                    if total_read >= start + expected_len {
-                        // We have a complete frame
-                        buf.truncate(start + expected_len);
-                        if start > 0 {
-                            buf.drain(..start);
-                        }
-                        return Ok(buf);
-                    }
-                }
-            }
-        }
-
-        // Prevent buffer overflow
-        if total_read >= MAX_FRAME_SIZE {
-            return Err(GatewayError::Protocol("Response too large".into()));
-        }
-    }
-}
-
-// ============================================================================
-// Channel Configuration
-// ============================================================================
-
-/// Configuration for channel parameters (from TOML config).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Dl645ChannelParamsConfig {
-    /// Meter address (12 BCD digits, required)
-    pub meter_address: String,
-
-    // TCP mode
-    /// TCP host address
-    #[serde(default)]
-    pub host: Option<String>,
-    /// TCP port
-    #[serde(default = "default_port")]
-    pub port: u16,
-
-    // Serial RTU mode
-    /// Serial device path (e.g., "/dev/ttyUSB0" or "/dev/tty.usbserial-*")
-    #[serde(default)]
-    pub device: Option<String>,
-    /// Serial baud rate (default: 2400 for older meters, 9600 for newer)
-    #[serde(default = "default_baud_rate")]
-    pub baud_rate: u32,
-    /// Data bits (default: 8)
-    #[serde(default = "default_data_bits")]
-    pub data_bits: u8,
-    /// Stop bits (default: 1)
-    #[serde(default = "default_stop_bits")]
-    pub stop_bits: u8,
-    /// Parity: "none", "even", "odd" (default: "even" per DL/T 645 standard)
-    #[serde(default = "default_parity")]
-    pub parity: String,
-
-    // Common parameters
-    /// Connection timeout in milliseconds
-    #[serde(default = "default_connect_timeout_ms")]
-    pub connect_timeout_ms: u64,
-    /// I/O timeout in milliseconds
-    #[serde(default = "default_io_timeout_ms")]
-    pub timeout_ms: u64,
-    /// Number of retries on failure
-    #[serde(default = "default_retry_count")]
-    pub retry_count: u32,
-    /// Delay between frames in milliseconds
-    #[serde(default = "default_frame_delay_ms")]
-    pub frame_delay_ms: u64,
-}
-
-fn default_port() -> u16 {
-    8899
-}
-fn default_baud_rate() -> u32 {
-    2400
-}
-fn default_data_bits() -> u8 {
-    DEFAULT_DATA_BITS
-}
-fn default_stop_bits() -> u8 {
-    DEFAULT_STOP_BITS
-}
-fn default_parity() -> String {
-    DEFAULT_PARITY.to_string()
-}
-fn default_connect_timeout_ms() -> u64 {
-    DEFAULT_CONNECT_TIMEOUT_MS
-}
-fn default_io_timeout_ms() -> u64 {
-    DEFAULT_IO_TIMEOUT_MS
-}
-fn default_retry_count() -> u32 {
-    DEFAULT_RETRY_COUNT
-}
-fn default_frame_delay_ms() -> u64 {
-    DEFAULT_FRAME_DELAY_MS
-}
-
-impl Dl645ChannelParamsConfig {
-    pub(crate) fn validate(&self) -> Result<()> {
-        MeterAddress::parse(&self.meter_address)?;
-
-        let host = self
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|host| !host.is_empty());
-        let device = self
-            .device
-            .as_deref()
-            .map(str::trim)
-            .filter(|device| !device.is_empty());
-        match (host, device) {
-            (Some(_), None) if self.port > 0 => {},
-            (None, Some(_)) => {},
-            (Some(_), None) => {
-                return Err(GatewayError::Config(
-                    "DL/T 645 TCP port must be greater than zero".to_owned(),
-                ));
-            },
-            _ => {
-                return Err(GatewayError::Config(
-                    "DL/T 645 requires exactly one nonblank host or serial device".to_owned(),
-                ));
-            },
-        }
-
-        if device.is_some() {
-            if self.baud_rate == 0 {
-                return Err(GatewayError::Config(
-                    "DL/T 645 baud_rate must be greater than zero".to_owned(),
-                ));
-            }
-            if !(5..=8).contains(&self.data_bits) {
-                return Err(GatewayError::Config(
-                    "DL/T 645 data_bits must be in 5..=8".to_owned(),
-                ));
-            }
-            if !matches!(self.stop_bits, 1 | 2) {
-                return Err(GatewayError::Config(
-                    "DL/T 645 stop_bits must be 1 or 2".to_owned(),
-                ));
-            }
-            if !matches!(self.parity.as_str(), "none" | "even" | "odd") {
-                return Err(GatewayError::Config(
-                    "DL/T 645 parity must be none, even, or odd".to_owned(),
-                ));
-            }
-        }
-
-        for (name, value) in [
-            ("connect_timeout_ms", self.connect_timeout_ms),
-            ("timeout_ms", self.timeout_ms),
-            ("frame_delay_ms", self.frame_delay_ms),
-        ] {
-            if !(1..=MAX_CHANNEL_TIMING_MS).contains(&value) {
-                return Err(GatewayError::Config(format!(
-                    "DL/T 645 {name} must be between 1 and {MAX_CHANNEL_TIMING_MS}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Check if this is a TCP configuration.
-    #[must_use]
-    pub fn is_tcp(&self) -> bool {
-        self.host.is_some()
-    }
-
-    /// Get the TCP address string.
-    pub fn tcp_address(&self) -> Option<String> {
-        self.host.as_ref().map(|h| format!("{}:{}", h, self.port))
-    }
-
-    /// Convert to internal channel config.
-    pub fn into_channel_config(self) -> Dl645ChannelConfig {
-        Dl645ChannelConfig {
-            meter_address: self.meter_address,
-            host: self.host,
-            port: self.port,
-            device: self.device,
-            baud_rate: self.baud_rate,
-            data_bits: self.data_bits,
-            stop_bits: self.stop_bits,
-            parity: self.parity,
-            connect_timeout: Duration::from_millis(self.connect_timeout_ms),
-            io_timeout: Duration::from_millis(self.timeout_ms),
-            retry_count: self.retry_count,
-            frame_delay: Duration::from_millis(self.frame_delay_ms),
-        }
-    }
-}
-
-/// Internal channel configuration.
-#[derive(Debug, Clone)]
-pub struct Dl645ChannelConfig {
-    /// Meter address (12 BCD digits)
-    pub meter_address: String,
-    /// TCP host
-    pub host: Option<String>,
-    /// TCP port
-    pub port: u16,
-    /// Serial device path
-    pub device: Option<String>,
-    /// Serial baud rate
-    pub baud_rate: u32,
-    /// Data bits
-    pub data_bits: u8,
-    /// Stop bits
-    pub stop_bits: u8,
-    /// Parity: "none", "even", "odd"
-    pub parity: String,
-    /// Connection timeout
-    pub connect_timeout: Duration,
-    /// I/O timeout
-    pub io_timeout: Duration,
-    /// Retry count
-    pub retry_count: u32,
-    /// Frame delay
-    pub frame_delay: Duration,
-}
-
-// ============================================================================
-// Channel Implementation
-// ============================================================================
-
-/// DL/T 645 channel adapter.
-///
-/// This implements the `ChannelRuntime` trait for DL/T 645-2007 protocol.
-/// The channel supports reading data from intelligent electricity meters
-/// but does not support control or adjustment commands.
-pub struct Dl645Channel {
-    /// Channel configuration
-    config: Dl645ChannelConfig,
-    /// Channel identifier
-    channel_id: u32,
-    /// Transport (TCP or Serial)
-    transport: Option<Dl645Transport>,
-    /// Connection state
-    state: ConnectionState,
-    /// Diagnostics
-    diagnostics: Arc<AtomicDiagnostics>,
-    /// Logging context
-    log_context: LogContext,
-}
-
-impl Dl645Channel {
-    /// Create a new DL/T 645 channel.
-    pub fn new(config: Dl645ChannelConfig, channel_id: u32) -> Self {
-        Self {
-            config,
-            channel_id,
-            transport: None,
-            state: ConnectionState::Disconnected,
-            diagnostics: Arc::new(AtomicDiagnostics::default()),
-            log_context: LogContext::new(channel_id),
-        }
-    }
-
-    /// Get a description of the current endpoint for logging.
-    fn endpoint_description(&self) -> String {
-        if let Some(host) = &self.config.host {
-            format!("{}:{}", host, self.config.port)
-        } else if let Some(device) = &self.config.device {
-            format!("{} @ {} baud", device, self.config.baud_rate)
-        } else {
-            "unknown".to_string()
-        }
-    }
-
-    /// Create transport based on channel config (TCP or Serial).
-    async fn create_transport(&self) -> Result<Dl645Transport> {
-        if let Some(host) = &self.config.host {
-            info!(
-                "[DL645:{}] Connecting via TCP to {}:{}",
-                self.channel_id, host, self.config.port
-            );
-            let timeout_ms = self.config.connect_timeout.as_millis() as u64;
-            Dl645Transport::connect_tcp(host, self.config.port, timeout_ms).await
-        } else if let Some(device) = &self.config.device {
-            info!(
-                "[DL645:{}] Connecting via Serial to {} @ {} baud",
-                self.channel_id, device, self.config.baud_rate
-            );
-            Dl645Transport::connect_serial(&self.config)
-        } else {
-            Err(GatewayError::Config(
-                "Either 'host' (TCP) or 'device' (Serial) must be specified".into(),
-            ))
-        }
-    }
-
-    /// Read a single data item by data identifier with retries.
-    async fn read_single_di(
-        &mut self,
-        meter_addr: &MeterAddress,
-        di: &DataIdentifier,
-    ) -> Result<Vec<u8>> {
-        let transport = self.transport.as_mut().ok_or(GatewayError::NotConnected)?;
-
-        let request = encode_read_request(meter_addr, di);
-        let timeout_ms = self.config.io_timeout.as_millis() as u64;
-
-        let mut last_error = None;
-        for attempt in 0..=self.config.retry_count {
-            if attempt > 0 {
-                debug!("Retry {} for DI {}", attempt, di);
-                tokio::time::sleep(self.config.frame_delay).await;
-            }
-
-            match transport.transact(&request, timeout_ms).await {
-                Ok(response) => match decode_response(&response) {
-                    Ok(resp) => return Ok(resp.data),
-                    Err(e) => last_error = Some(e),
-                },
-                Err(e) => last_error = Some(e),
-            }
-        }
-
-        Err(last_error.unwrap_or_else(|| GatewayError::Protocol("Unknown error".into())))
-    }
-
-    /// Read all standard data points sequentially (DL/T 645 is request-response).
-    async fn read_standard_points(
-        &mut self,
-        meter_addr: &MeterAddress,
-    ) -> (DataBatch, Vec<PointFailure>, u64, u64) {
-        let mut batch = DataBatch::default();
-        let mut failures = Vec::new();
-        let mut read_count = 0u64;
-        let mut error_count = 0u64;
-
-        for (di_code, point_id, _name, format) in STANDARD_POINTS {
-            if read_count > 0 || error_count > 0 {
-                tokio::time::sleep(self.config.frame_delay).await;
-            }
-
-            let di = DataIdentifier::from_u32(*di_code);
-
-            match self.read_single_di(meter_addr, &di).await {
-                Ok(raw_data) => match parse_bcd_data(&raw_data, *format) {
-                    Ok(value) => {
-                        batch.add(DataPoint::new(*point_id, PointType::Telemetry, value));
-                        read_count += 1;
-                        debug!(
-                            "[DL645:{}] Read DI {:08X} -> point {} = {}",
-                            self.channel_id, di_code, point_id, value
-                        );
-                    },
-                    Err(e) => {
-                        error_count += 1;
-                        warn!(
-                            "[DL645:{}] Failed to parse DI {:08X} (point {}): {}",
-                            self.channel_id, di_code, point_id, e
-                        );
-                        failures.push(PointFailure::with_error(*point_id, e.to_string()));
-                    },
-                },
-                Err(e) => {
-                    error_count += 1;
-                    warn!(
-                        "[DL645:{}] Failed to read DI {:08X} (point {}): {}",
-                        self.channel_id, di_code, point_id, e
-                    );
-                    failures.push(PointFailure::with_error(*point_id, e.to_string()));
-                },
-            }
-        }
-
-        (batch, failures, read_count, error_count)
-    }
-}
-
-// ============================================================================
-// Trait Implementations
-// ============================================================================
-
-impl HasMetadata for Dl645Channel {
-    fn metadata() -> DriverMetadata {
-        use serde_json::{Map, Value};
-        let mut config = Map::new();
-        config.insert(
-            "meter_address".to_string(),
-            Value::String("123456789012".to_string()),
-        );
-        config.insert(
-            "host".to_string(),
-            Value::String("192.168.1.200".to_string()),
-        );
-        config.insert("port".to_string(), Value::Number(8899.into()));
-        config.insert("timeout_ms".to_string(), Value::Number(3000.into()));
-        config.insert("retry_count".to_string(), Value::Number(2.into()));
-        config.insert("frame_delay_ms".to_string(), Value::Number(200.into()));
-
-        DriverMetadata {
-            name: "dl645",
-            display_name: "DL/T 645-2007",
-            description: "DL/T 645-2007 smart meter protocol (read-only, uses standard data points)",
-            is_recommended: false,
-            example_config: Value::Object(config),
-            parameters: vec![],
-        }
-    }
-}
-
-#[async_trait]
-impl ChannelRuntime for Dl645Channel {
-    async fn connect(&mut self) -> Result<()> {
-        let start_time = std::time::Instant::now();
-        let old_state = self.state;
-        self.state = ConnectionState::Connecting;
-        self.log_context
-            .log_state_changed(old_state, ConnectionState::Connecting)
-            .await;
-
-        // Validate meter address first
-        if let Err(e) = MeterAddress::parse(&self.config.meter_address) {
-            self.state = ConnectionState::Error;
-            let err_msg = format!("Invalid meter address: {}", e);
-            self.log_context
-                .log_error(&err_msg, ErrorContext::Connection)
-                .await;
-            return Err(GatewayError::Config(err_msg));
-        }
-
-        let duration_ms = start_time.elapsed().as_millis() as u64;
-
-        match self.create_transport().await {
-            Ok(transport) => {
-                self.transport = Some(transport);
-                self.state = ConnectionState::Connected;
-
-                let endpoint = self.endpoint_description();
-                info!(
-                    "[DL645:{}] Connected to {} (meter: {})",
-                    self.channel_id, endpoint, self.config.meter_address
-                );
-                self.log_context.log_connected(&endpoint, duration_ms).await;
-                self.log_context
-                    .log_state_changed(ConnectionState::Connecting, ConnectionState::Connected)
-                    .await;
-                Ok(())
-            },
-            Err(e) => {
-                self.state = ConnectionState::Error;
-                self.log_context
-                    .log_error(&e.to_string(), ErrorContext::Connection)
-                    .await;
-                self.log_context
-                    .log_state_changed(ConnectionState::Connecting, ConnectionState::Error)
-                    .await;
-                Err(e)
-            },
-        }
-    }
-
-    async fn disconnect(&mut self) -> Result<()> {
-        let old_state = self.state;
-
-        if let Some(mut transport) = self.transport.take() {
-            let _ = transport.close().await;
-        }
-
-        self.state = ConnectionState::Disconnected;
-
-        self.log_context.log_disconnected(None).await;
-        self.log_context
-            .log_state_changed(old_state, ConnectionState::Disconnected)
-            .await;
-
-        Ok(())
-    }
-
-    async fn poll_once(&mut self) -> PollResult {
-        let start_time = std::time::Instant::now();
-
-        // Check connection
-        if self.transport.is_none() {
-            self.log_context
-                .log_error("Not connected", ErrorContext::Polling)
-                .await;
-            return PollResult::failed(fail_all_standard_points("Not connected"));
-        }
-
-        // Parse meter address from config
-        let meter_addr = match MeterAddress::parse(&self.config.meter_address) {
-            Ok(addr) => addr,
-            Err(e) => {
-                let err_msg = format!("Invalid meter address: {}", e);
-                self.log_context
-                    .log_error(&err_msg, ErrorContext::Polling)
-                    .await;
-                return PollResult::failed(fail_all_standard_points(&err_msg));
-            },
-        };
-
-        let (batch, failures, read_count, error_count) =
-            self.read_standard_points(&meter_addr).await;
-
-        self.diagnostics.add_read(read_count);
-        self.diagnostics.add_error(error_count);
-
-        let duration_ms = start_time.elapsed().as_millis() as u64;
-        debug!(
-            "[DL645:{}] poll_once: read {} points, {} failures in {}ms",
-            self.channel_id,
-            batch.len(),
-            failures.len(),
-            duration_ms
-        );
-
-        self.log_context
-            .log_poll_cycle(
-                batch.len(),
-                duration_ms,
-                read_count as usize,
-                error_count as usize,
-            )
-            .await;
-
-        if failures.is_empty() {
-            PollResult::success(batch)
-        } else {
-            PollResult::partial(batch, failures)
-        }
-    }
-
-    async fn diagnostics(&self) -> Result<Diagnostics> {
-        let snapshot = self.diagnostics.snapshot();
-        Ok(Diagnostics {
-            protocol: "dl645".to_string(),
-            connection_state: self.state,
-            read_count: snapshot.read_count,
-            write_count: snapshot.write_count,
-            error_count: snapshot.error_count,
-            last_error: None,
-            extra: serde_json::Value::Null,
-        })
-    }
-
-    fn connection_state(&self) -> ConnectionState {
-        self.state
-    }
-
-    fn set_log_handler(&mut self, handler: Arc<dyn ChannelLogHandler>) {
-        self.log_context.set_handler(handler);
-    }
-
-    fn set_log_config(&mut self, config: ChannelLogConfig) {
-        self.log_context.set_config(config);
-    }
-}
-
-// ============================================================================
-// Tests
-// ============================================================================
-
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use crate::protocols::{ChannelRuntime, ConnectionState};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    fn params() -> anyhow::Result<Dl645ChannelParamsConfig> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "meter_address": "123456789012", "host":"127.0.0.1"
+        }))?)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn connection_state_query_is_safe_on_a_tokio_runtime_thread() {
-        let params = Dl645ChannelParamsConfig {
-            meter_address: "123456789012".to_string(),
-            host: Some("127.0.0.1".to_string()),
-            port: 8899,
-            device: None,
-            baud_rate: 2400,
-            data_bits: 8,
-            stop_bits: 1,
-            parity: "even".to_string(),
-            connect_timeout_ms: 5000,
-            timeout_ms: 3000,
-            retry_count: 2,
-            frame_delay_ms: 200,
-        };
+    async fn connection_state_query_is_safe_on_a_tokio_runtime_thread() -> anyhow::Result<()> {
+        let params = params()?;
         let channel = Dl645Channel::new(params.into_channel_config(), 645);
 
         assert_eq!(channel.connection_state(), ConnectionState::Disconnected);
+        Ok(())
     }
 
     #[test]
-    fn test_meter_address_from_str() {
-        let addr = MeterAddress::parse("123456789012").unwrap();
+    fn test_meter_address_from_str() -> Result<()> {
+        let addr = MeterAddress::parse("123456789012")?;
         assert_eq!(addr.to_string(), "123456789012");
+        Ok(())
     }
 
     #[test]
-    fn test_meter_address_wire_format() {
-        let addr = MeterAddress::parse("123456789012").unwrap();
+    fn test_meter_address_wire_format() -> Result<()> {
+        let addr = MeterAddress::parse("123456789012")?;
         let wire = addr.to_wire_bytes();
-        // Reversed: 12 90 78 56 34 12 -> wire order
+        assert_eq!(wire, [0x12, 0x90, 0x78, 0x56, 0x34, 0x12]);
         assert_eq!(wire[0], 0x12);
         assert_eq!(wire[5], 0x12);
+        Ok(())
     }
 
     #[test]
@@ -1450,25 +458,27 @@ mod tests {
     }
 
     #[test]
-    fn test_data_identifier_from_hex() {
-        let di = DataIdentifier::from_hex_str("00010000").unwrap();
+    fn test_data_identifier_from_hex() -> Result<()> {
+        let di = DataIdentifier::from_hex_str("00010000")?;
         assert_eq!(di.to_hex_string(), "00010000");
+        Ok(())
     }
 
     #[test]
-    fn test_data_identifier_wire_format() {
-        let di = DataIdentifier::from_hex_str("00010000").unwrap();
+    fn test_data_identifier_wire_format() -> Result<()> {
+        let di = DataIdentifier::from_hex_str("00010000")?;
         let wire = di.to_wire_bytes();
         // DI3-DI2-DI1-DI0 = 00-01-00-00, wire order is [DI0, DI1, DI2, DI3]
         assert_eq!(wire, [0x00, 0x00, 0x01, 0x00]);
+        Ok(())
     }
 
     #[test]
     fn test_encode_decode_data() {
-        let original = vec![0x00, 0x01, 0x02, 0xFF];
-        let encoded = encode_data(&original);
+        let original = [0x00, 0x01, 0x02, 0xFF];
+        let encoded = encode_data(original);
         let decoded = decode_data(&encoded);
-        assert_eq!(original, decoded);
+        assert_eq!(decoded, original);
     }
 
     #[test]
@@ -1481,9 +491,9 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_read_request() {
-        let meter_addr = MeterAddress::parse("123456789012").unwrap();
-        let data_id = DataIdentifier::from_hex_str("00010000").unwrap();
+    fn test_encode_read_request() -> Result<()> {
+        let meter_addr = MeterAddress::parse("123456789012")?;
+        let data_id = DataIdentifier::from_hex_str("00010000")?;
 
         let frame = encode_read_request(&meter_addr, &data_id);
 
@@ -1492,43 +502,26 @@ mod tests {
         assert_eq!(frame[7], FRAME_START);
         assert_eq!(frame[8], CTRL_READ_DATA);
         assert_eq!(frame[9], 4); // Data length
-        assert_eq!(*frame.last().unwrap(), FRAME_END);
+        assert_eq!(frame.last(), Some(&FRAME_END));
 
         // Verify frame length: 1 + 6 + 1 + 1 + 1 + 4 + 1 + 1 = 16
         assert_eq!(frame.len(), 16);
+        Ok(())
     }
 
     #[test]
-    fn test_decode_response_valid() {
-        // Construct a valid response frame
-        // Meter address: 123456789012 (reversed)
-        // DI: 00010000
-        // Data: some energy value
-
+    fn test_decode_response_valid() -> Result<()> {
         let mut frame = vec![
-            0x68, // Start
-            0x12, 0x90, 0x78, 0x56, 0x34, 0x12, // Address (reversed)
-            0x68, // Start 2
-            0x91, // Control (normal response)
-            0x08, // Data length (4 DI + 4 data)
+            0x68, 0x12, 0x90, 0x78, 0x56, 0x34, 0x12, 0x68, 0x91, 0x08, 0x33, 0x33, 0x34, 0x33,
+            0x45, 0x67, 0x89, 0xab,
         ];
-
-        // DI + Data encoded with +0x33
-        let di_data: [u8; 8] = [0x00, 0x00, 0x01, 0x00, 0x12, 0x34, 0x56, 0x78];
-        let encoded: Vec<u8> = di_data.iter().map(|&b| b.wrapping_add(0x33)).collect();
-        frame.extend_from_slice(&encoded);
-
-        // Checksum
-        let cs = calculate_checksum(&frame);
-        frame.push(cs);
-
-        // End
+        frame.push(calculate_checksum(&frame));
         frame.push(0x16);
-
-        let response = decode_response(&frame).unwrap();
+        let response = decode_response(&frame)?;
         assert_eq!(response.meter_addr.to_string(), "123456789012");
         assert_eq!(response.data_id.to_hex_string(), "00010000");
         assert_eq!(response.data, vec![0x12, 0x34, 0x56, 0x78]);
+        Ok(())
     }
 
     #[test]
@@ -1551,66 +544,58 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_energy() {
+    fn test_parse_energy() -> Result<()> {
         // 123456.78 kWh -> [0x78, 0x56, 0x34, 0x12] (BCD, LSB first)
         let data = vec![0x78, 0x56, 0x34, 0x12];
-        let value = parse_energy(&data).unwrap();
+        let value = parse_bcd_data(&data, DataFormat::Energy)?;
         assert!((value - 123456.78).abs() < 0.001);
+        Ok(())
     }
 
     #[test]
-    fn test_parse_voltage() {
+    fn test_parse_voltage() -> Result<()> {
         // 220.5 V -> [0x05, 0x22] (XXX.X, BCD)
         let data = vec![0x05, 0x22];
-        let value = parse_voltage(&data).unwrap();
+        let value = parse_bcd_data(&data, DataFormat::Voltage)?;
         assert!((value - 220.5).abs() < 0.01);
+        Ok(())
     }
 
     #[test]
-    fn test_parse_current() {
-        // 10.123 A -> [0x23, 0x11, 0x00] (XXX.XXX, BCD)
+    fn test_parse_current() -> Result<()> {
+        // 1.123 A -> [0x23, 0x11, 0x00] (XXX.XXX, BCD)
         let data = vec![0x23, 0x11, 0x00];
-        let value = parse_current(&data).unwrap();
+        let value = parse_bcd_data(&data, DataFormat::Current)?;
         assert!((value - 1.123).abs() < 0.001);
+        Ok(())
     }
 
     #[test]
-    fn test_data_format_detection() {
-        let energy_di = DataIdentifier::from_hex_str("00010000").unwrap();
+    fn test_data_format_detection() -> Result<()> {
+        let energy_di = DataIdentifier::from_hex_str("00010000")?;
         assert!(matches!(
             DataFormat::from_data_id(&energy_di),
             DataFormat::Energy
         ));
 
-        let voltage_di = DataIdentifier::from_hex_str("02010100").unwrap();
+        let voltage_di = DataIdentifier::from_hex_str("02010100")?;
         assert!(matches!(
             DataFormat::from_data_id(&voltage_di),
             DataFormat::Voltage
         ));
 
-        let current_di = DataIdentifier::from_hex_str("02020100").unwrap();
+        let current_di = DataIdentifier::from_hex_str("02020100")?;
         assert!(matches!(
             DataFormat::from_data_id(&current_di),
             DataFormat::Current
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_channel_config_tcp() {
-        let params = Dl645ChannelParamsConfig {
-            meter_address: "123456789012".to_string(),
-            host: Some("192.168.1.100".to_string()),
-            port: 8899,
-            device: None,
-            baud_rate: 2400,
-            data_bits: 8,
-            stop_bits: 1,
-            parity: "even".to_string(),
-            connect_timeout_ms: 5000,
-            timeout_ms: 3000,
-            retry_count: 2,
-            frame_delay_ms: 200,
-        };
+    fn test_channel_config_tcp() -> anyhow::Result<()> {
+        let mut params = params()?;
+        params.host = Some("192.168.1.100".into());
 
         assert!(params.is_tcp());
         assert_eq!(params.tcp_address(), Some("192.168.1.100:8899".to_string()));
@@ -1619,24 +604,14 @@ mod tests {
         assert_eq!(config.meter_address, "123456789012");
         assert_eq!(config.connect_timeout, Duration::from_millis(5000));
         assert_eq!(config.io_timeout, Duration::from_millis(3000));
+        Ok(())
     }
 
     #[test]
-    fn test_channel_config_serial() {
-        let params = Dl645ChannelParamsConfig {
-            meter_address: "123456789012".to_string(),
-            host: None,
-            port: 8899,
-            device: Some("/dev/ttyUSB0".to_string()),
-            baud_rate: 2400,
-            data_bits: 8,
-            stop_bits: 1,
-            parity: "even".to_string(),
-            connect_timeout_ms: 5000,
-            timeout_ms: 3000,
-            retry_count: 2,
-            frame_delay_ms: 200,
-        };
+    fn test_channel_config_serial() -> anyhow::Result<()> {
+        let mut params = params()?;
+        params.host = None;
+        params.device = Some("/dev/ttyUSB0".into());
 
         assert!(!params.is_tcp());
         assert_eq!(params.tcp_address(), None);
@@ -1646,6 +621,7 @@ mod tests {
         assert_eq!(config.device, Some("/dev/ttyUSB0".to_string()));
         assert_eq!(config.baud_rate, 2400);
         assert_eq!(config.parity, "even");
+        Ok(())
     }
 
     #[test]
@@ -1670,11 +646,91 @@ mod tests {
         assert_eq!(STANDARD_POINTS.len(), 11);
 
         // Verify all DI codes are unique
-        let di_codes: Vec<u32> = STANDARD_POINTS.iter().map(|(di, _, _, _)| *di).collect();
+        let di_codes: Vec<u32> = STANDARD_POINTS.iter().map(|(di, _)| *di).collect();
         let unique_count = di_codes
             .iter()
             .collect::<std::collections::HashSet<_>>()
             .len();
         assert_eq!(di_codes.len(), unique_count);
+    }
+
+    #[test]
+    fn formats_match_fixed_points_and_preserve_sign_and_precision() -> Result<()> {
+        use DataFormat::*;
+        let expected = [
+            Energy,
+            Energy,
+            Voltage,
+            Voltage,
+            Voltage,
+            Current,
+            Current,
+            Current,
+            Power,
+            Power,
+            PowerFactor,
+        ];
+        for (&(code, _), format) in STANDARD_POINTS.iter().zip(expected) {
+            assert_eq!(format as u8, DataFormat::from_di_code(code) as u8);
+        }
+        for (format, bytes, expected) in [
+            (Power, &[0x34, 0x12, 0x85][..], -5.1234_f64),
+            (PowerFactor, &[0x23, 0x81], -0.123),
+            (PowerFactor, &[0, 0x80], -0.0),
+            (Voltage, &[0x05, 0x22], 220.5),
+            (Current, &[0x23, 0x11, 0], 1.123),
+            (Energy, &[0x78, 0x56, 0x34, 0x12], 123456.78),
+        ] {
+            assert_eq!(parse_bcd_data(bytes, format)?.to_bits(), expected.to_bits());
+            assert!(parse_bcd_data(&bytes[..bytes.len() - 1], format).is_err());
+        }
+        assert_eq!(parse_bcd_data(&[], Raw)?, 0.0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn polling_retries_a_bad_frame_but_not_an_incomplete_value() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut params = params()?;
+        params.port = listener.local_addr()?.port();
+        params.frame_delay_ms = 1;
+        params.retry_count = 1;
+        let mut channel = Dl645Channel::new(params.into_channel_config(), 1);
+        assert_eq!(channel.poll_once().await.failure_count(), 11);
+        channel.connect().await?;
+        let (mut peer, _) = listener.accept().await?;
+        let meter = async {
+            let mut request = [0; 16];
+            for attempt in 0_usize..=11 {
+                peer.read_exact(&mut request).await?;
+                let index = attempt.saturating_sub(1);
+                let code = STANDARD_POINTS[index].0;
+                assert_eq!(
+                    &request[10..14],
+                    &code.to_le_bytes().map(|b| b.wrapping_add(0x33))
+                );
+                let mut reply = request[..14].to_vec();
+                reply[8] = 0x91;
+                if attempt != 2 {
+                    reply[9] = 8;
+                    reply.extend_from_slice(&[0x34, 0x33, 0x33, 0x33]);
+                }
+                reply.push(calculate_checksum(&reply) ^ u8::from(attempt == 0));
+                reply.push(0x16);
+                peer.write_all(&reply).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let (sent, poll) = timeout(Duration::from_secs(5), async {
+            tokio::join!(meter, channel.poll_once())
+        })
+        .await?;
+        sent?;
+        assert_eq!((poll.success_count(), poll.failure_count()), (10, 1));
+        assert_eq!(poll.failures[0].point_id, 2);
+        let d = channel.diagnostics().await?;
+        assert_eq!((d.read_count, d.error_count), (10, 1));
+        channel.disconnect().await?;
+        Ok(())
     }
 }

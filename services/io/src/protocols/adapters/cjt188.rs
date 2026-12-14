@@ -13,11 +13,10 @@ use std::time::Duration;
 use aether_core::PointType;
 use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::timeout;
-use tokio_serial::{DataBits, Parity, SerialPortBuilderExt, SerialStream, StopBits};
 
+use super::serial_gateway::{self, Gateway, Transport, checksum};
 use crate::protocols::core::data::{DataBatch, DataPoint, Value};
 use crate::protocols::core::diagnostics::AtomicDiagnostics;
 use crate::protocols::core::error::{GatewayError, Result};
@@ -25,7 +24,7 @@ use crate::protocols::core::logging::{ChannelLogConfig, ChannelLogHandler, LogCo
 use crate::protocols::core::metadata::{
     DriverMetadata, HasMetadata, ParameterMetadata, ParameterType,
 };
-use crate::protocols::core::point::TransformConfig;
+use crate::protocols::core::point::PointConfig;
 use crate::protocols::core::traits::{ConnectionState, Diagnostics, PointFailure, PollResult};
 use crate::protocols::runtime::ChannelRuntime;
 
@@ -35,39 +34,30 @@ const CONTROL_READ_DATA: u8 = 0x01;
 const CONTROL_READ_DATA_RESPONSE: u8 = 0x81;
 const MAX_DATA_LENGTH: usize = 255;
 const MAX_WAKE_BYTES: usize = 16;
-const DEFAULT_PORT: u16 = 8_899;
-const DEFAULT_BAUD_RATE: u32 = 2_400;
-const DEFAULT_TIMEOUT_MS: u64 = 2_000;
 
-fn default_port() -> u16 {
-    DEFAULT_PORT
+const fn default_port() -> u16 {
+    8_899
 }
 
-fn default_baud_rate() -> u32 {
-    DEFAULT_BAUD_RATE
+const fn default_baud_rate() -> u32 {
+    2_400
 }
 
-fn default_timeout_ms() -> u64 {
-    DEFAULT_TIMEOUT_MS
-}
-
-fn default_parity() -> String {
-    "even".to_owned()
+const fn default_timeout_ms() -> u64 {
+    2_000
 }
 
 /// CJ/T 188 channel parameters. Exactly one of `host` and `device` is required.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cjt188ParamsConfig {
-    #[serde(default)]
     pub(crate) host: Option<String>,
     #[serde(default = "default_port")]
     pub(crate) port: u16,
-    #[serde(default)]
     pub(crate) device: Option<String>,
     #[serde(default = "default_baud_rate")]
     pub(crate) baud_rate: u32,
-    #[serde(default = "default_parity")]
+    #[serde(default = "serial_gateway::default_parity")]
     pub(crate) parity: String,
     #[serde(default = "default_timeout_ms")]
     pub(crate) timeout_ms: u64,
@@ -76,44 +66,20 @@ pub(crate) struct Cjt188ParamsConfig {
 }
 
 impl Cjt188ParamsConfig {
+    fn gateway(&self) -> Gateway<'_> {
+        Gateway {
+            protocol: "CJ/T 188",
+            host: self.host.as_deref(),
+            port: self.port,
+            device: self.device.as_deref(),
+            baud_rate: self.baud_rate,
+            parity: &self.parity,
+            timeout_ms: self.timeout_ms,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
-        let host = self
-            .host
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-        let device = self
-            .device
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-        if host == device {
-            return Err(GatewayError::Config(
-                "CJ/T 188 requires exactly one nonblank host or serial device".to_owned(),
-            ));
-        }
-        if host && self.port == 0 {
-            return Err(GatewayError::Config(
-                "CJ/T 188 TCP port must be greater than zero".to_owned(),
-            ));
-        }
-        if self.baud_rate == 0 {
-            return Err(GatewayError::Config(
-                "CJ/T 188 baud_rate must be greater than zero".to_owned(),
-            ));
-        }
-        if !matches!(
-            self.parity.to_ascii_lowercase().as_str(),
-            "none" | "even" | "odd"
-        ) {
-            return Err(GatewayError::Config(
-                "CJ/T 188 parity must be none, even, or odd".to_owned(),
-            ));
-        }
-        if self.timeout_ms == 0 || self.timeout_ms > aether_config::io::MAX_CHANNEL_TIMING_MS {
-            return Err(GatewayError::Config(format!(
-                "CJ/T 188 timeout_ms must be between 1 and {}",
-                aether_config::io::MAX_CHANNEL_TIMING_MS
-            )));
-        }
+        self.gateway().validate()?;
         parse_meter_address(&self.meter_address)?;
         Ok(())
     }
@@ -131,17 +97,6 @@ pub(crate) enum Cjt188DataType {
     F32Le,
 }
 
-impl Cjt188DataType {
-    fn fixed_byte_len(self) -> Option<usize> {
-        match self {
-            Self::BcdLe => None,
-            Self::U8 => Some(1),
-            Self::U16Le | Self::I16Le => Some(2),
-            Self::U32Le | Self::I32Le | Self::F32Le => Some(4),
-        }
-    }
-}
-
 /// Per-point mapping into one CJ/T 188 data response.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -156,15 +111,18 @@ pub(crate) struct Cjt188PointMapping {
 
 impl Cjt188PointMapping {
     fn byte_len(&self) -> Result<usize> {
-        match (self.data_type.fixed_byte_len(), self.byte_length) {
-            (Some(length), None) => Ok(length),
-            (Some(_), Some(_)) => Err(GatewayError::Config(
-                "CJ/T 188 byte_length is valid only for bcd_le mappings".to_owned(),
-            )),
-            (None, Some(length @ 1..=8)) => Ok(length),
-            (None, _) => Err(GatewayError::Config(
+        use Cjt188DataType::*;
+        match (self.data_type, self.byte_length) {
+            (BcdLe, Some(length @ 1..=8)) => Ok(length),
+            (BcdLe, _) => Err(GatewayError::Config(
                 "CJ/T 188 bcd_le mappings require byte_length between 1 and 8".to_owned(),
             )),
+            (_, Some(_)) => Err(GatewayError::Config(
+                "CJ/T 188 byte_length is valid only for bcd_le mappings".to_owned(),
+            )),
+            (U8, None) => Ok(1),
+            (U16Le | I16Le, None) => Ok(2),
+            (U32Le | I32Le | F32Le, None) => Ok(4),
         }
     }
 }
@@ -178,7 +136,7 @@ pub(crate) fn parse_point_mapping(
             "CJ/T 188 adapter is read-only and supports telemetry and signal mappings".to_owned(),
         ));
     }
-    let mapping: Cjt188PointMapping = serde_json::from_value(mapping.clone())
+    let mapping = Cjt188PointMapping::deserialize(mapping)
         .map_err(|error| GatewayError::Config(format!("invalid CJ/T 188 mapping: {error}")))?;
     let length = mapping.byte_len()?;
     mapping
@@ -191,36 +149,7 @@ pub(crate) fn parse_point_mapping(
     Ok(mapping)
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Cjt188PointConfig {
-    pub(crate) point_id: u32,
-    pub(crate) point_type: PointType,
-    pub(crate) mapping: Cjt188PointMapping,
-    pub(crate) scale: f64,
-    pub(crate) offset: f64,
-    pub(crate) reverse: bool,
-}
-
-enum Cjt188Transport {
-    Tcp(TcpStream),
-    Serial(SerialStream),
-}
-
-impl Cjt188Transport {
-    async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        match self {
-            Self::Tcp(stream) => write_all(stream, bytes).await,
-            Self::Serial(stream) => write_all(stream, bytes).await,
-        }
-    }
-
-    async fn read_frame(&mut self, duration: Duration) -> Result<Vec<u8>> {
-        match self {
-            Self::Tcp(stream) => read_frame(stream, duration).await,
-            Self::Serial(stream) => read_frame(stream, duration).await,
-        }
-    }
-}
+type Cjt188PointConfig = PointConfig<Cjt188PointMapping>;
 
 /// CJ/T 188 polling channel.
 pub struct Cjt188Channel {
@@ -228,7 +157,8 @@ pub struct Cjt188Channel {
     params: Cjt188ParamsConfig,
     meter_address: [u8; 7],
     points: Vec<Cjt188PointConfig>,
-    transport: Option<Cjt188Transport>,
+    groups: BTreeMap<u16, Vec<usize>>,
+    transport: Option<Transport>,
     sequence: u8,
     state: ConnectionState,
     diagnostics: AtomicDiagnostics,
@@ -243,7 +173,13 @@ impl Cjt188Channel {
     ) -> Result<Self> {
         params.validate()?;
         let meter_address = parse_meter_address(&params.meter_address)?;
+        // Poll by data identifier, preserving configured order within each group.
+        let mut groups = BTreeMap::<u16, Vec<usize>>::new();
+        for (index, point) in points.iter().enumerate() {
+            groups.entry(point.address.data_id).or_default().push(index);
+        }
         Ok(Self {
+            groups,
             channel_id,
             params,
             meter_address,
@@ -255,33 +191,48 @@ impl Cjt188Channel {
             log_context: LogContext::new(channel_id),
         })
     }
+}
 
-    async fn read_identifier(&mut self, data_id: u16) -> Result<Vec<u8>> {
-        self.sequence = self.sequence.wrapping_add(1);
-        let request = encode_read_request(
-            self.params.meter_type,
-            self.meter_address,
-            data_id,
-            self.sequence,
-        )?;
-        let transport = self.transport.as_mut().ok_or(GatewayError::NotConnected)?;
-        let duration = Duration::from_millis(self.params.timeout_ms);
-        timeout(duration, transport.write_all(&request))
-            .await
-            .map_err(|_| GatewayError::WriteTimeout)??;
-        let response = transport.read_frame(duration).await?;
-        decode_read_response(
-            &response,
-            self.params.meter_type,
-            self.meter_address,
-            data_id,
-            self.sequence,
-        )
-    }
+async fn read_identifier(
+    transport: &mut Transport,
+    params: &Cjt188ParamsConfig,
+    address: [u8; 7],
+    data_id: u16,
+    sequence: u8,
+) -> Result<Vec<u8>> {
+    let request = encode_read_request(params.meter_type, address, data_id, sequence)?;
+    let duration = Duration::from_millis(params.timeout_ms);
+    serial_gateway::write_frame(transport, &request, duration).await?;
+    let response = read_frame(transport, duration).await?;
+    decode_read_response(&response, params.meter_type, address, data_id, sequence)
 }
 
 impl HasMetadata for Cjt188Channel {
     fn metadata() -> DriverMetadata {
+        let mut parameters = serial_gateway::parameters(
+            default_port(),
+            default_baud_rate(),
+            default_timeout_ms(),
+            "Serial gateway hostname or IP; mutually exclusive with device",
+            "Serial gateway TCP port",
+            "Frame timeout in milliseconds",
+        );
+        parameters.extend([
+            ParameterMetadata::required(
+                "meter_type",
+                "Meter type",
+                "CJ/T 188 meter type byte",
+                ParameterType::Integer,
+            )
+            .with_integer_range(0, u64::from(u8::MAX)),
+            ParameterMetadata::required(
+                "meter_address",
+                "Meter address",
+                "Fourteen-digit BCD meter address",
+                ParameterType::String,
+            )
+            .with_min_length(14),
+        ]);
         DriverMetadata {
             name: "cjt188",
             display_name: "CJ/T 188",
@@ -289,73 +240,13 @@ impl HasMetadata for Cjt188Channel {
             is_recommended: true,
             example_config: serde_json::json!({
                 "device": "/dev/ttyUSB0",
-                "baud_rate": DEFAULT_BAUD_RATE,
+                "baud_rate": default_baud_rate(),
                 "parity": "even",
-                "timeout_ms": DEFAULT_TIMEOUT_MS,
+                "timeout_ms": default_timeout_ms(),
                 "meter_type": 16,
                 "meter_address": "00000000000001"
             }),
-            parameters: vec![
-                ParameterMetadata::optional(
-                    "host",
-                    "TCP host",
-                    "Serial gateway hostname or IP; mutually exclusive with device",
-                    ParameterType::String,
-                    serde_json::Value::Null,
-                ),
-                ParameterMetadata::optional(
-                    "port",
-                    "TCP port",
-                    "Serial gateway TCP port",
-                    ParameterType::Integer,
-                    serde_json::json!(DEFAULT_PORT),
-                )
-                .with_integer_range(1, u64::from(u16::MAX)),
-                ParameterMetadata::optional(
-                    "device",
-                    "Serial device",
-                    "Serial device path; mutually exclusive with host",
-                    ParameterType::String,
-                    serde_json::Value::Null,
-                ),
-                ParameterMetadata::optional(
-                    "baud_rate",
-                    "Baud rate",
-                    "Serial baud rate",
-                    ParameterType::Integer,
-                    serde_json::json!(DEFAULT_BAUD_RATE),
-                )
-                .with_integer_range(1, u64::from(u32::MAX)),
-                ParameterMetadata::optional(
-                    "parity",
-                    "Parity",
-                    "Serial parity: none, even, or odd",
-                    ParameterType::String,
-                    serde_json::json!("even"),
-                ),
-                ParameterMetadata::optional(
-                    "timeout_ms",
-                    "Timeout",
-                    "Frame timeout in milliseconds",
-                    ParameterType::Integer,
-                    serde_json::json!(DEFAULT_TIMEOUT_MS),
-                )
-                .with_integer_range(1, aether_config::io::MAX_CHANNEL_TIMING_MS),
-                ParameterMetadata::required(
-                    "meter_type",
-                    "Meter type",
-                    "CJ/T 188 meter type byte",
-                    ParameterType::Integer,
-                )
-                .with_integer_range(0, u64::from(u8::MAX)),
-                ParameterMetadata::required(
-                    "meter_address",
-                    "Meter address",
-                    "Fourteen-digit BCD meter address",
-                    ParameterType::String,
-                )
-                .with_min_length(14),
-            ],
+            parameters,
         }
     }
 }
@@ -364,33 +255,7 @@ impl HasMetadata for Cjt188Channel {
 impl ChannelRuntime for Cjt188Channel {
     async fn connect(&mut self) -> Result<()> {
         self.state = ConnectionState::Connecting;
-        let transport = if let Some(host) = self.params.host.as_deref() {
-            let stream = timeout(
-                Duration::from_millis(self.params.timeout_ms),
-                TcpStream::connect((host, self.params.port)),
-            )
-            .await
-            .map_err(|_| GatewayError::ConnectionTimeout(self.params.timeout_ms))?
-            .map_err(|error| GatewayError::Connection(error.to_string()))?;
-            Cjt188Transport::Tcp(stream)
-        } else {
-            let device = self.params.device.as_deref().ok_or_else(|| {
-                GatewayError::Config("CJ/T 188 serial device is missing".to_owned())
-            })?;
-            let parity = match self.params.parity.to_ascii_lowercase().as_str() {
-                "none" => Parity::None,
-                "odd" => Parity::Odd,
-                _ => Parity::Even,
-            };
-            let serial = tokio_serial::new(device, self.params.baud_rate)
-                .data_bits(DataBits::Eight)
-                .parity(parity)
-                .stop_bits(StopBits::One)
-                .open_native_async()
-                .map_err(|error| GatewayError::Connection(error.to_string()))?;
-            Cjt188Transport::Serial(serial)
-        };
-        self.transport = Some(transport);
+        self.transport = Some(self.params.gateway().connect().await?);
         self.state = ConnectionState::Connected;
         Ok(())
     }
@@ -402,58 +267,48 @@ impl ChannelRuntime for Cjt188Channel {
     }
 
     async fn poll_once(&mut self) -> PollResult {
-        if self.transport.is_none() {
-            return PollResult::failed(
-                self.points
-                    .iter()
-                    .map(|point| PointFailure::new(point.point_id, "Not connected"))
-                    .collect(),
-            );
-        }
-
-        let groups = self.points.iter().cloned().fold(
-            BTreeMap::<u16, Vec<Cjt188PointConfig>>::new(),
-            |mut groups, point| {
-                groups.entry(point.mapping.data_id).or_default().push(point);
-                groups
-            },
-        );
-        let mut batch = DataBatch::with_capacity(self.points.len());
+        let Some(transport) = self.transport.as_mut() else {
+            return serial_gateway::not_connected(&self.points);
+        };
+        let mut data = DataBatch::with_capacity(self.points.len());
         let mut failures = Vec::new();
-        for (data_id, points) in groups {
-            match self.read_identifier(data_id).await {
-                Ok(payload) => {
-                    for point in points {
-                        match decode_point(&payload, &point) {
-                            Ok(value) => {
-                                batch.add(DataPoint::new(point.point_id, point.point_type, value));
-                                self.diagnostics.inc_read();
-                            },
-                            Err(error) => {
-                                self.diagnostics.record_error(error.to_string());
-                                failures.push(PointFailure::with_error(
-                                    point.point_id,
-                                    error.to_string(),
-                                ));
-                            },
-                        }
-                    }
-                },
+        for (&id, indices) in &self.groups {
+            self.sequence = self.sequence.wrapping_add(1);
+            let points = indices.iter().map(|&i| &self.points[i]);
+            let payload = match read_identifier(
+                transport,
+                &self.params,
+                self.meter_address,
+                id,
+                self.sequence,
+            )
+            .await
+            {
+                Ok(payload) => payload,
                 Err(error) => {
-                    self.diagnostics.record_error(error.to_string());
+                    let message = error.to_string();
+                    self.diagnostics.record_error(&message);
                     failures.extend(
-                        points.into_iter().map(|point| {
-                            PointFailure::with_error(point.point_id, error.to_string())
-                        }),
+                        points.map(|point| PointFailure::with_error(point.id, message.clone())),
                     );
+                    continue;
                 },
+            };
+            for point in points {
+                match decode_point(&payload, point) {
+                    Ok(value) => {
+                        data.add(DataPoint::new(point.id, point.point_type, value));
+                        self.diagnostics.inc_read();
+                    },
+                    Err(error) => {
+                        let message = error.to_string();
+                        self.diagnostics.record_error(&message);
+                        failures.push(PointFailure::with_error(point.id, message));
+                    },
+                }
             }
         }
-        if failures.is_empty() {
-            PollResult::success(batch)
-        } else {
-            PollResult::partial(batch, failures)
-        }
+        PollResult { data, failures }
     }
 
     async fn diagnostics(&self) -> Result<Diagnostics> {
@@ -487,11 +342,6 @@ impl ChannelRuntime for Cjt188Channel {
     }
 }
 
-async fn write_all(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
-    stream.write_all(bytes).await.map_err(GatewayError::Io)?;
-    stream.flush().await.map_err(GatewayError::Io)
-}
-
 async fn read_frame(stream: &mut (impl AsyncRead + Unpin), duration: Duration) -> Result<Vec<u8>> {
     timeout(duration, read_frame_inner(stream))
         .await
@@ -499,39 +349,24 @@ async fn read_frame(stream: &mut (impl AsyncRead + Unpin), duration: Duration) -
 }
 
 async fn read_frame_inner(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
-    let mut byte = [0_u8; 1];
     let mut wake_count = 0;
     loop {
-        stream
-            .read_exact(&mut byte)
-            .await
-            .map_err(GatewayError::Io)?;
-        if byte[0] == FRAME_START {
-            break;
+        match stream.read_u8().await? {
+            FRAME_START => break,
+            0xfe if wake_count < MAX_WAKE_BYTES => wake_count += 1,
+            _ => {
+                return Err(GatewayError::InvalidResponse(
+                    "CJ/T 188 frame does not start with 0x68".to_owned(),
+                ));
+            },
         }
-        if byte[0] != 0xfe || wake_count >= MAX_WAKE_BYTES {
-            return Err(GatewayError::InvalidResponse(
-                "CJ/T 188 frame does not start with 0x68".to_owned(),
-            ));
-        }
-        wake_count += 1;
     }
-
-    let mut header_rest = [0_u8; 10];
-    stream
-        .read_exact(&mut header_rest)
-        .await
-        .map_err(GatewayError::Io)?;
-    let data_length = usize::from(header_rest[9]);
-    let mut tail = vec![0_u8; data_length + 2];
-    stream
-        .read_exact(&mut tail)
-        .await
-        .map_err(GatewayError::Io)?;
-    let mut frame = Vec::with_capacity(11 + tail.len());
-    frame.push(FRAME_START);
-    frame.extend_from_slice(&header_rest);
-    frame.extend_from_slice(&tail);
+    let mut header = [0_u8; 11];
+    header[0] = FRAME_START;
+    stream.read_exact(&mut header[1..]).await?;
+    let mut frame = vec![0; 13 + usize::from(header[10])];
+    frame[..11].copy_from_slice(&header);
+    stream.read_exact(&mut frame[11..]).await?;
     Ok(frame)
 }
 
@@ -541,13 +376,9 @@ fn parse_meter_address(value: &str) -> Result<[u8; 7]> {
             "CJ/T 188 meter_address must contain exactly fourteen decimal digits".to_owned(),
         ));
     }
-    let bytes = value.as_bytes();
     let mut address = [0_u8; 7];
-    for (index, target) in address.iter_mut().enumerate() {
-        let source = 6 - index;
-        let high = bytes[source * 2] - b'0';
-        let low = bytes[source * 2 + 1] - b'0';
-        *target = (high << 4) | low;
+    for (target, digits) in address.iter_mut().zip(value.as_bytes().rchunks_exact(2)) {
+        *target = ((digits[0] - b'0') << 4) | (digits[1] - b'0');
     }
     Ok(address)
 }
@@ -558,11 +389,12 @@ fn encode_read_request(
     data_id: u16,
     sequence: u8,
 ) -> Result<Vec<u8>> {
+    let [low, high] = data_id.to_le_bytes();
     encode_frame(
         meter_type,
         address,
         CONTROL_READ_DATA,
-        &[(data_id & 0xff) as u8, (data_id >> 8) as u8, sequence],
+        &[low, high, sequence],
     )
 }
 
@@ -576,8 +408,7 @@ fn encode_frame(meter_type: u8, address: [u8; 7], control: u8, data: &[u8]) -> R
     frame.push(control);
     frame.push(data_length);
     frame.extend_from_slice(data);
-    let checksum = frame.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
-    frame.push(checksum);
+    frame.push(checksum(&frame));
     frame.push(FRAME_END);
     Ok(frame)
 }
@@ -601,10 +432,7 @@ fn decode_read_response(
         ));
     }
     let checksum_index = frame.len() - 2;
-    let checksum = frame[..checksum_index]
-        .iter()
-        .fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
-    if checksum != frame[checksum_index] {
+    if checksum(&frame[..checksum_index]) != frame[checksum_index] {
         return Err(GatewayError::InvalidResponse(
             "CJ/T 188 checksum mismatch".to_owned(),
         ));
@@ -642,28 +470,24 @@ fn decode_read_response(
 }
 
 fn decode_point(payload: &[u8], point: &Cjt188PointConfig) -> Result<Value> {
-    let length = point.mapping.byte_len()?;
+    use Cjt188DataType::*;
+    let length = point.address.byte_len()?;
     let data = payload
-        .get(point.mapping.byte_offset..point.mapping.byte_offset + length)
-        .ok_or_else(|| {
-            GatewayError::InvalidResponse(format!(
+        .get(point.address.byte_offset..)
+        .and_then(|tail| tail.get(..length));
+    let raw = match (point.address.data_type, data) {
+        (BcdLe, Some(bytes)) => decode_bcd_le(bytes)?,
+        (U8, Some(&[v])) => f64::from(v),
+        (U16Le, Some(&[a, b])) => f64::from(u16::from_le_bytes([a, b])),
+        (U32Le, Some(&[a, b, c, d])) => f64::from(u32::from_le_bytes([a, b, c, d])),
+        (I16Le, Some(&[a, b])) => f64::from(i16::from_le_bytes([a, b])),
+        (I32Le, Some(&[a, b, c, d])) => f64::from(i32::from_le_bytes([a, b, c, d])),
+        (F32Le, Some(&[a, b, c, d])) => f64::from(f32::from_le_bytes([a, b, c, d])),
+        _ => {
+            return Err(GatewayError::InvalidResponse(format!(
                 "CJ/T 188 payload is too short for point {}",
-                point.point_id
-            ))
-        })?;
-    let raw = match point.mapping.data_type {
-        Cjt188DataType::BcdLe => decode_bcd_le(data)?,
-        Cjt188DataType::U8 => f64::from(data[0]),
-        Cjt188DataType::U16Le => f64::from(u16::from_le_bytes([data[0], data[1]])),
-        Cjt188DataType::U32Le => {
-            f64::from(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
-        },
-        Cjt188DataType::I16Le => f64::from(i16::from_le_bytes([data[0], data[1]])),
-        Cjt188DataType::I32Le => {
-            f64::from(i32::from_le_bytes([data[0], data[1], data[2], data[3]]))
-        },
-        Cjt188DataType::F32Le => {
-            f64::from(f32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+                point.id
+            )));
         },
     };
     if !raw.is_finite() {
@@ -671,24 +495,14 @@ fn decode_point(payload: &[u8], point: &Cjt188PointConfig) -> Result<Value> {
             "CJ/T 188 value is not finite".to_owned(),
         ));
     }
-    if point.point_type == PointType::Signal {
-        let value = raw != 0.0;
-        Ok(Value::Bool(if point.reverse { !value } else { value }))
-    } else {
-        let value = TransformConfig::linear(point.scale, point.offset).apply(raw);
-        if !value.is_finite() {
-            return Err(GatewayError::DataConversion(
-                "CJ/T 188 transformed value is not finite".to_owned(),
-            ));
-        }
-        Ok(Value::Float(value))
-    }
+    serial_gateway::transform(point, raw).ok_or_else(|| {
+        GatewayError::DataConversion("CJ/T 188 transformed value is not finite".to_owned())
+    })
 }
 
 fn decode_bcd_le(data: &[u8]) -> Result<f64> {
     let mut value = 0_u64;
-    let mut multiplier = 1_u64;
-    for byte in data {
+    for byte in data.iter().rev() {
         let low = byte & 0x0f;
         let high = byte >> 4;
         if low > 9 || high > 9 {
@@ -697,11 +511,8 @@ fn decode_bcd_le(data: &[u8]) -> Result<f64> {
             ));
         }
         value = value
-            .checked_add(u64::from(low) * multiplier)
-            .and_then(|value| value.checked_add(u64::from(high) * multiplier * 10))
-            .ok_or_else(|| GatewayError::DataConversion("BCD value overflow".to_owned()))?;
-        multiplier = multiplier
             .checked_mul(100)
+            .and_then(|n| n.checked_add(u64::from(high * 10 + low)))
             .ok_or_else(|| GatewayError::DataConversion("BCD value overflow".to_owned()))?;
     }
     Ok(value as f64)
@@ -710,19 +521,77 @@ fn decode_bcd_le(data: &[u8]) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocols::core::point::TransformConfig;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
 
-    #[test]
-    fn address_is_bcd_encoded_low_byte_first() {
-        assert_eq!(
-            parse_meter_address("12345678901234").expect("address"),
-            [0x34, 0x12, 0x90, 0x78, 0x56, 0x34, 0x12]
-        );
+    #[tokio::test]
+    async fn polls_once_per_identifier_and_isolates_point_and_group_errors() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let params = Cjt188ParamsConfig::deserialize(&serde_json::json!({
+            "host": "127.0.0.1", "port": listener.local_addr()?.port(),
+            "meter_type": 16, "meter_address": "00000000000001",
+        }))
+        .map_err(|e| GatewayError::Config(e.to_string()))?;
+        let points =
+            [(4, 2, 0), (3, 1, 0), (2, 2, 1), (1, 1, 1)].map(|(id, data_id, byte_offset)| {
+                PointConfig::telemetry(
+                    id,
+                    Cjt188PointMapping {
+                        data_id,
+                        byte_offset,
+                        data_type: Cjt188DataType::U8,
+                        byte_length: None,
+                    },
+                )
+            });
+        let mut channel = Cjt188Channel::new(params, 1, points.into())?;
+        let failed_ids =
+            |poll: &PollResult| poll.failures.iter().map(|f| f.point_id).collect::<Vec<_>>();
+        assert_eq!(failed_ids(&channel.poll_once().await), [4, 3, 2, 1]);
+        channel.connect().await?;
+        let (mut peer, _) = listener.accept().await?;
+        for seq in [1, 3] {
+            // A short first payload fails one point. A stale sequence fails the whole second group.
+            for data_id in [1, 2] {
+                let response = encode_frame(
+                    16,
+                    channel.meter_address,
+                    CONTROL_READ_DATA_RESPONSE,
+                    &[data_id, 0, seq, 42],
+                )?;
+                peer.write_all(&response).await?;
+            }
+            let poll = channel.poll_once().await;
+            assert_eq!(poll.success_count(), 1);
+            assert_eq!(
+                poll.data.iter().next().map(|p| (p.id, p.value)),
+                Some((3, Value::Float(42.0)))
+            );
+            assert_eq!(failed_ids(&poll), [1, 4, 2]);
+            for (id, expected) in [(1, seq), (2, seq + 1)] {
+                let request = read_frame(&mut peer, Duration::from_secs(2)).await?;
+                assert_eq!(&request[11..14], &[id, 0, expected]);
+            }
+        }
+        let d = channel.diagnostics().await?;
+        assert_eq!((d.read_count, d.error_count), (2, 4));
+        channel.disconnect().await
     }
 
     #[test]
-    fn request_and_response_frames_validate_identity_and_checksum() {
-        let address = parse_meter_address("00000000000001").expect("address");
-        let request = encode_read_request(0x10, address, 0x901f, 7).expect("request");
+    fn address_is_bcd_encoded_low_byte_first() -> Result<()> {
+        assert_eq!(
+            parse_meter_address("12345678901234")?,
+            [0x34, 0x12, 0x90, 0x78, 0x56, 0x34, 0x12]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn request_and_response_frames_validate_identity_and_checksum() -> Result<()> {
+        let address = parse_meter_address("00000000000001")?;
+        let request = encode_read_request(0x10, address, 0x901f, 7)?;
         assert_eq!(&request[..11], &[0x68, 0x10, 1, 0, 0, 0, 0, 0, 0, 1, 3]);
 
         let response = encode_frame(
@@ -730,89 +599,60 @@ mod tests {
             address,
             CONTROL_READ_DATA_RESPONSE,
             &[0x1f, 0x90, 7, 0x78, 0x56, 0x34, 0x12],
-        )
-        .expect("response");
+        )?;
         assert_eq!(
-            decode_read_response(&response, 0x10, address, 0x901f, 7).expect("payload"),
+            decode_read_response(&response, 0x10, address, 0x901f, 7)?,
             [0x78, 0x56, 0x34, 0x12]
         );
+        Ok(())
     }
 
     #[test]
-    fn bcd_and_numeric_mappings_decode_with_point_transform() {
-        let bcd_point = Cjt188PointConfig {
-            point_id: 1,
-            point_type: PointType::Telemetry,
-            mapping: Cjt188PointMapping {
-                data_id: 1,
-                byte_offset: 0,
-                data_type: Cjt188DataType::BcdLe,
-                byte_length: Some(1),
-            },
-            scale: 0.01,
-            offset: 0.0,
-            reverse: false,
+    fn bcd_and_numeric_mappings_decode_with_point_transform() -> Result<()> {
+        let bcd = Cjt188PointMapping {
+            data_id: 1,
+            byte_offset: 0,
+            data_type: Cjt188DataType::BcdLe,
+            byte_length: Some(1),
         };
-        assert_eq!(
-            decode_point(&[0x78], &bcd_point).expect("value"),
-            Value::Float(0.78)
-        );
+        let raw = Cjt188PointMapping {
+            data_type: Cjt188DataType::U8,
+            byte_length: None,
+            ..bcd
+        };
+        let bcd_point =
+            PointConfig::telemetry(1, bcd).with_transform(TransformConfig::linear(0.01, 0.0));
+        assert_eq!(decode_point(&[0x78], &bcd_point)?, Value::Float(0.78));
 
-        let signal = Cjt188PointConfig {
-            point_id: 2,
-            point_type: PointType::Signal,
-            mapping: Cjt188PointMapping {
-                data_id: 1,
-                byte_offset: 0,
-                data_type: Cjt188DataType::U8,
-                byte_length: None,
-            },
-            scale: 1.0,
-            offset: 0.0,
+        let signal = PointConfig::signal(2, raw).with_transform(TransformConfig {
             reverse: true,
-        };
-        assert_eq!(
-            decode_point(&[1], &signal).expect("value"),
-            Value::Bool(false)
-        );
+            ..Default::default()
+        });
+        assert_eq!(decode_point(&[1], &signal)?, Value::Bool(false));
+        Ok(())
     }
 
     #[test]
-    fn mapping_is_read_only_and_strict() {
-        let mapping = serde_json::json!({
-            "data_id": 36895,
-            "byte_offset": 1,
-            "data_type": "u32_le"
-        });
+    fn mapping_is_read_only_and_strict() -> Result<()> {
+        use serde_json::json;
+        let mapping = json!({"data_id": 36895, "byte_offset": 1, "data_type": "u32_le"});
         assert!(parse_point_mapping(&mapping, PointType::Telemetry).is_ok());
         assert!(parse_point_mapping(&mapping, PointType::Control).is_err());
-        assert!(
-            parse_point_mapping(
-                &serde_json::json!({
-                    "data_id": 1,
-                    "byte_offset": 254,
-                    "data_type": "u32_le"
-                }),
-                PointType::Telemetry
-            )
-            .is_err()
-        );
-        assert!(
-            parse_point_mapping(
-                &serde_json::json!({"data_id": 1, "data_type": "bcd_le"}),
-                PointType::Telemetry
-            )
-            .is_err()
-        );
+        for invalid in [
+            json!({"data_id": 1, "byte_offset": 254, "data_type": "u32_le"}),
+            json!({"data_id": 1, "data_type": "bcd_le"}),
+            json!({"data_id": 1, "data_type": "u8", "byte_length": 1}),
+            json!({"data_id": 1, "data_type": "u8", "unknown": true}),
+        ] {
+            assert!(parse_point_mapping(&invalid, PointType::Telemetry).is_err());
+        }
         let bcd = parse_point_mapping(
-            &serde_json::json!({
-                "data_id": 1,
-                "data_type": "bcd_le",
-                "byte_length": 4
-            }),
+            &json!({"data_id": 1, "data_type": "bcd_le", "byte_length": 4}),
             PointType::Telemetry,
-        )
-        .expect("multi-byte BCD mapping");
-        assert_eq!(bcd.byte_len().expect("length"), 4);
+        )?;
+        assert_eq!(bcd.byte_len()?, 4);
+        assert_eq!(decode_bcd_le(&[0x78, 0x56, 0x34, 0x12])?, 12_345_678.0);
+        assert!(decode_bcd_le(&[0xfa]).is_err());
+        Ok(())
     }
 }

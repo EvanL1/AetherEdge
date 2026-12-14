@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use axum::{
     Extension,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::HeaderMap,
     response::Json,
 };
@@ -12,7 +12,7 @@ use axum::{
 use crate::api::dto::{AppError, SuccessResponse};
 use crate::api::routes::AppState;
 use crate::point_topology::{
-    PointDefinitionMutation, PointKind, PointMutation, PointPatchMutation, PointTopologyMutation,
+    PointDefinitionMutation, PointKind, PointMutation, PointTopologyMutation,
     PointTopologyMutationResult,
 };
 
@@ -43,8 +43,18 @@ pub async fn batch_point_operations_handler(
     Query(reload_query): Query<crate::api::dto::AutoReloadQuery>,
     Extension(boundary): Extension<PointTopologyHttpBoundary>,
     headers: HeaderMap,
-    Json(request): Json<PointBatchRequest>,
+    payload: Result<Json<PointBatchRequest>, JsonRejection>,
 ) -> Result<Json<SuccessResponse<PointBatchResult>>, AppError> {
+    let Json(request) = payload.map_err(|error| {
+        let status = match error {
+            JsonRejection::JsonDataError(_) => axum::http::StatusCode::BAD_REQUEST,
+            _ => error.status(),
+        };
+        AppError::new(
+            status,
+            crate::api::dto::ErrorInfo::new(error.body_text()).with_code(status.as_u16()),
+        )
+    })?;
     let started = Instant::now();
     if request.create.is_empty() && request.update.is_empty() && request.delete.is_empty() {
         return Err(AppError::bad_request(
@@ -52,21 +62,10 @@ pub async fn batch_point_operations_handler(
         ));
     }
 
-    let mut create_stat = OperationStat {
-        total: request.create.len(),
-        ..OperationStat::default()
-    };
-    let mut update_stat = OperationStat {
-        total: request.update.len(),
-        ..OperationStat::default()
-    };
-    let mut delete_stat = OperationStat {
-        total: request.delete.len(),
-        ..OperationStat::default()
-    };
-
-    let mut mutations =
-        Vec::with_capacity(create_stat.total + update_stat.total + delete_stat.total);
+    let create = request.create.len();
+    let update = request.update.len();
+    let delete = request.delete.len();
+    let mut mutations = Vec::with_capacity(create + update + delete);
     for item in request.delete {
         mutations.push(delete_mutation(item)?);
     }
@@ -89,57 +88,29 @@ pub async fn batch_point_operations_handler(
     let request_id = acceptance.request_id().to_string();
     let resulting_revision = acceptance.resulting_revision().get();
     let audit = completion_audit(acceptance.completion_audit());
-    let outcomes = match acceptance.into_result() {
-        PointTopologyMutationResult::Batch { outcomes } => outcomes,
-        PointTopologyMutationResult::Single { .. }
-        | PointTopologyMutationResult::Provisioned { .. }
-        | PointTopologyMutationResult::MappingsUpdated { .. } => {
-            return Err(AppError::internal_error(
-                "Point topology application returned an invalid batch receipt",
-            ));
-        },
+    let PointTopologyMutationResult::Batch { point_count } = acceptance.into_result() else {
+        return Err(AppError::internal_error(
+            "Point topology application returned an invalid batch receipt",
+        ));
     };
-
-    let mut errors = Vec::new();
-    for outcome in outcomes {
-        let statistic = match outcome.operation {
-            "create" => &mut create_stat,
-            "update" => &mut update_stat,
-            "delete" => &mut delete_stat,
-            _ => {
-                return Err(AppError::internal_error(
-                    "Point topology application returned an invalid operation",
-                ));
-            },
-        };
-        if let Some(error) = outcome.error {
-            statistic.failed += 1;
-            errors.push(PointBatchError {
-                operation: outcome.operation.to_string(),
-                point_type: outcome.point_type.to_string(),
-                point_id: outcome.point_id,
-                error,
-            });
-        } else {
-            statistic.succeeded += 1;
-        }
-    }
-
-    let total_operations = create_stat.total + update_stat.total + delete_stat.total;
-    let succeeded = create_stat.succeeded + update_stat.succeeded + delete_stat.succeeded;
-    let failed = create_stat.failed + update_stat.failed + delete_stat.failed;
     trigger_channel_reload_if_needed(channel_id, &state, reload_query.auto_reload).await;
 
+    // The transaction rolls back on the first error. Keep the HTTP receipt shape.
+    let committed = |total| OperationStat {
+        total,
+        succeeded: total,
+        failed: 0,
+    };
     Ok(Json(SuccessResponse::new(PointBatchResult {
-        total_operations,
-        succeeded,
-        failed,
+        total_operations: point_count,
+        succeeded: point_count,
+        failed: 0,
         operation_stats: OperationStats {
-            create: create_stat,
-            update: update_stat,
-            delete: delete_stat,
+            create: committed(create),
+            update: committed(update),
+            delete: committed(delete),
         },
-        errors,
+        errors: Vec::new(),
         duration_ms: started.elapsed().as_millis() as u64,
         request_id,
         resulting_revision,
@@ -292,18 +263,7 @@ fn update_mutation(item: PointBatchUpdateItem) -> Result<PointMutation, AppError
     Ok(PointMutation::Update {
         kind: PointKind::parse(&item.point_type).map_err(AppError::bad_request)?,
         point_id: item.point_id,
-        patch: PointPatchMutation {
-            signal_name: item.data.signal_name,
-            description: item.data.description,
-            unit: item.data.unit,
-            scale: item.data.scale,
-            offset: item.data.offset,
-            data_type: item.data.data_type,
-            reverse: item.data.reverse,
-            minimum: item.data.min_value,
-            maximum: item.data.max_value,
-            step: item.data.step,
-        },
+        patch: item.data.into_patch(),
     })
 }
 
