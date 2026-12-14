@@ -4,9 +4,9 @@
 //! database back to YAML/CSV files.
 
 use anyhow::{Context, Result};
-use serde_yml;
-use sqlx::{Row, SqlitePool};
-use std::collections::{BTreeMap, HashMap};
+use common::{ApiConfig, BaseServiceConfig, LoggingConfig, service_ports};
+use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info};
@@ -147,67 +147,28 @@ impl ConfigExporter {
     async fn export_io(&self, output_dir: &Path) -> Result<ExportResult> {
         let mut result = ExportResult::default();
 
-        // Export service configuration
-        let mut service_config = self.export_io_config().await?;
+        let mut config = IoConfig::default();
+        self.load_service_settings(
+            &mut config.service,
+            &mut config.api,
+            6000,
+            Some(&mut config.logging),
+        )
+        .await?;
         let yaml_path = output_dir.join("io.yaml");
 
-        // Export channels
-        let channels = self.export_channels().await?;
-        result.records_exported += channels.len();
-        // Wrap in Arc to match IoConfig.channels type, use iter + cloned to keep channels for later iteration
-        service_config.channels = channels.iter().map(|c| Arc::new(c.clone())).collect();
+        config.channels = self.export_channels().await?;
+        result.records_exported += config.channels.len();
+        std::fs::write(yaml_path, serde_yml::to_string(&config)?)?;
+        result.files_exported.push("io.yaml".into());
 
-        let yaml_content = serde_yml::to_string(&service_config)?;
-        std::fs::write(&yaml_path, yaml_content)?;
-        result.files_exported.push("io.yaml".to_string());
-
-        // Export per-channel point CSVs and mapping CSVs
-        for channel in &channels {
-            let ch_id = channel.id();
-            let channel_dir = output_dir.join(ch_id.to_string());
-            std::fs::create_dir_all(&channel_dir)?;
-
-            for point_type in ["telemetry", "signal", "control", "adjustment"] {
-                // Export point definitions
-                let points = self.export_points_by_channel(point_type, ch_id).await?;
-                if !points.is_empty() {
-                    let csv_path = channel_dir.join(format!("{}.csv", point_type));
-                    self.write_csv(&csv_path, &POINT_CSV_HEADERS, &points)?;
-                    result
-                        .files_exported
-                        .push(format!("{}/{}.csv", ch_id, point_type));
-                    result.records_exported += points.len();
-                }
-
-                // Export protocol mappings
-                let mappings = self
-                    .export_channel_mappings_from_points(point_type, ch_id)
+        for channel in &config.channels {
+            let channel_id = channel.id();
+            let dir = output_dir.join(channel_id.to_string());
+            std::fs::create_dir_all(&dir)?;
+            for kind in ["telemetry", "signal", "control", "adjustment"] {
+                self.export_points(channel_id, kind, &dir, &mut result)
                     .await?;
-                if !mappings.is_empty() {
-                    let mapping_dir = channel_dir.join("mapping");
-                    std::fs::create_dir_all(&mapping_dir)?;
-
-                    // Build ordered headers: point_id first, then remaining keys sorted
-                    let headers: Vec<String> = {
-                        let mut extra_keys: Vec<String> = mappings[0]
-                            .keys()
-                            .filter(|k| k.as_str() != "point_id")
-                            .cloned()
-                            .collect();
-                        extra_keys.sort();
-                        let mut ordered = vec!["point_id".to_string()];
-                        ordered.extend(extra_keys);
-                        ordered
-                    };
-                    let header_refs: Vec<&str> = headers.iter().map(|s| s.as_str()).collect();
-
-                    let csv_path = mapping_dir.join(format!("{}_mapping.csv", point_type));
-                    self.write_csv(&csv_path, &header_refs, &mappings)?;
-                    result
-                        .files_exported
-                        .push(format!("{}/mapping/{}_mapping.csv", ch_id, point_type));
-                    result.records_exported += mappings.len();
-                }
             }
         }
 
@@ -233,24 +194,18 @@ impl ConfigExporter {
     async fn export_automation(&self, output_dir: &Path) -> Result<ExportResult> {
         let mut result = ExportResult::default();
 
-        // Export service configuration
-        let service_config = self.export_automation_config().await?;
+        let mut config = AutomationConfig::default();
+        self.load_service_settings(
+            &mut config.service,
+            &mut config.api,
+            service_ports::IO_PORT,
+            None,
+        )
+        .await?;
         let yaml_path = output_dir.join("automation.yaml");
-        let yaml_content = serde_yml::to_string(&service_config)?;
+        let yaml_content = serde_yml::to_string(&config)?;
         std::fs::write(&yaml_path, yaml_content)?;
         result.files_exported.push("automation.yaml".to_string());
-
-        // The kernel has no implicit product hierarchy to export.
-        let products_hierarchy = self.export_products_hierarchy();
-        if !products_hierarchy.is_empty() {
-            let products_yaml = output_dir.join("products.yaml");
-            let records_count = products_hierarchy.len();
-            let mut root: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
-            root.insert("products".to_string(), products_hierarchy);
-            std::fs::write(&products_yaml, serde_yml::to_string(&root)?)?;
-            result.files_exported.push("products.yaml".to_string());
-            result.records_exported += records_count;
-        }
 
         // Export instances
         let instances = self.export_instances().await?;
@@ -291,10 +246,16 @@ impl ConfigExporter {
     async fn export_rules(&self, output_dir: &Path) -> Result<ExportResult> {
         let mut result = ExportResult::default();
 
-        // Export service configuration
-        let service_config = self.export_rules_config().await?;
+        let mut config = RulesConfig::default();
+        self.load_service_settings(
+            &mut config.service,
+            &mut config.api,
+            service_ports::AUTOMATION_PORT,
+            None,
+        )
+        .await?;
         let yaml_path = output_dir.join("rules.yaml");
-        let yaml_content = serde_yml::to_string(&service_config)?;
+        let yaml_content = serde_yml::to_string(&config)?;
         std::fs::write(&yaml_path, yaml_content)?;
         result.files_exported.push("rules.yaml".to_string());
 
@@ -313,35 +274,34 @@ impl ConfigExporter {
         Ok(result)
     }
 
-    // Helper methods for io export
-    async fn export_io_config(&self) -> Result<IoConfig> {
-        let mut config = IoConfig::default();
-
-        // Query service configuration
+    async fn load_service_settings(
+        &self,
+        service: &mut BaseServiceConfig,
+        api: &mut ApiConfig,
+        fallback_port: u16,
+        mut logging: Option<&mut LoggingConfig>,
+    ) -> Result<()> {
         let rows = sqlx::query("SELECT key, value FROM service_config")
             .fetch_all(&self.pool)
             .await?;
-
         for row in rows {
-            let key: String = row.try_get("key")?;
+            let key: &str = row.try_get("key")?;
             let value: String = row.try_get("value")?;
-
-            match key.as_str() {
-                "service_name" => config.service.name = value,
-                "api_host" => config.api.host = value,
-                "service.port" | "api_port" | "port" => {
-                    config.api.port = value.parse().unwrap_or(6000)
+            match (key, logging.as_deref_mut()) {
+                ("service_name", _) => service.name = value,
+                ("api_host", _) => api.host = value,
+                ("service.port" | "api_port" | "port", _) => {
+                    api.port = value.parse().unwrap_or(fallback_port)
                 },
-                "log_level" => config.logging.level = value,
-                "log_file_prefix" => config.logging.file_prefix = Some(value),
+                ("log_level", Some(log)) => log.level = value,
+                ("log_file_prefix", Some(log)) => log.file_prefix = Some(value),
                 _ => {},
             }
         }
-
-        Ok(config)
+        Ok(())
     }
 
-    async fn export_channels(&self) -> Result<Vec<ChannelConfig>> {
+    async fn export_channels(&self) -> Result<Vec<Arc<ChannelConfig>>> {
         let mut channels = Vec::new();
 
         let rows = sqlx::query("SELECT channel_id, name, protocol, enabled, config FROM channels")
@@ -372,152 +332,96 @@ impl ConfigExporter {
                 logging: stored_config.logging,
             };
 
-            channels.push(channel);
+            channels.push(Arc::new(channel));
         }
 
         Ok(channels)
     }
 
-    async fn export_points_by_channel(
+    async fn export_points(
         &self,
-        point_type: &str,
         channel_id: u32,
-    ) -> Result<Vec<HashMap<String, String>>> {
-        let table = match point_type {
-            "telemetry" => "telemetry_points",
-            "signal" => "signal_points",
-            "control" => "control_points",
-            "adjustment" => "adjustment_points",
-            _ => return Ok(Vec::new()),
-        };
-
+        kind: &str,
+        dir: &Path,
+        result: &mut ExportResult,
+    ) -> Result<()> {
         let query = format!(
-            "SELECT point_id, signal_name, scale, offset, unit, reverse, data_type, description
-             FROM {} WHERE channel_id = ? ORDER BY point_id",
-            table
+            "SELECT point_id, signal_name, scale, offset, unit, reverse, data_type, description, protocol_mappings
+             FROM {kind}_points WHERE channel_id = ? ORDER BY point_id"
         );
-
         let rows = sqlx::query(&query)
-            .bind(channel_id as i64)
+            .bind(i64::from(channel_id))
             .fetch_all(&self.pool)
             .await?;
-
-        let mut points = Vec::new();
-        for row in rows {
-            let mut point = HashMap::new();
-            point.insert(
-                "point_id".to_string(),
-                row.try_get::<i64, _>("point_id")?.to_string(),
-            );
-            point.insert("signal_name".to_string(), row.try_get("signal_name")?);
-
-            if let Ok(scale) = row.try_get::<f64, _>("scale") {
-                point.insert("scale".to_string(), scale.to_string());
-            }
-            if let Ok(offset) = row.try_get::<f64, _>("offset") {
-                point.insert("offset".to_string(), offset.to_string());
-            }
-            if let Ok(Some(u)) = row.try_get::<Option<String>, _>("unit") {
-                point.insert("unit".to_string(), u);
-            }
-            if let Ok(reverse) = row.try_get::<bool, _>("reverse") {
-                point.insert("reverse".to_string(), reverse.to_string());
-            }
-            if let Ok(Some(dt)) = row.try_get::<Option<String>, _>("data_type") {
-                point.insert("data_type".to_string(), dt);
-            }
-            if let Ok(Some(desc)) = row.try_get::<Option<String>, _>("description") {
-                point.insert("description".to_string(), desc);
-            }
-
-            points.push(point);
+        if rows.is_empty() {
+            return Ok(());
         }
 
-        Ok(points)
-    }
-
-    async fn export_channel_mappings_from_points(
-        &self,
-        point_type: &str,
-        channel_id: u32,
-    ) -> Result<Vec<HashMap<String, String>>> {
-        let table = match point_type {
-            "telemetry" => "telemetry_points",
-            "signal" => "signal_points",
-            "control" => "control_points",
-            "adjustment" => "adjustment_points",
-            _ => return Ok(Vec::new()),
-        };
-
-        let query = format!(
-            "SELECT point_id, protocol_mappings FROM {} WHERE channel_id = ? AND protocol_mappings IS NOT NULL ORDER BY point_id",
-            table
-        );
-
-        let rows = sqlx::query(&query)
-            .bind(channel_id as i64)
-            .fetch_all(&self.pool)
-            .await?;
-
+        let mut points = Vec::with_capacity(rows.len());
         let mut mappings = Vec::new();
         for row in rows {
-            let point_id: i64 = row.try_get("point_id")?;
-            let pm_str: String = row.try_get("protocol_mappings")?;
-
-            if let Ok(serde_json::Value::Object(obj)) =
-                serde_json::from_str::<serde_json::Value>(&pm_str)
+            let id = row.try_get::<i64, _>("point_id")?.to_string();
+            if let Some(raw) = row.try_get::<Option<String>, _>("protocol_mappings")?
+                && let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(&raw)
             {
                 let mut mapping = HashMap::new();
-                mapping.insert("point_id".to_string(), point_id.to_string());
-
-                for (k, v) in obj {
-                    let val_str = match v {
-                        serde_json::Value::Number(n) => n.to_string(),
-                        serde_json::Value::String(s) => s,
-                        serde_json::Value::Bool(b) => b.to_string(),
+                for (key, value) in fields {
+                    let text = match value {
+                        serde_json::Value::String(text) => text,
+                        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+                            value.to_string()
+                        },
                         _ => continue,
                     };
-                    mapping.insert(k, val_str);
+                    mapping.insert(key, text);
                 }
-
+                mapping.insert("point_id".into(), id.clone());
                 mappings.push(mapping);
             }
+            points.push(Self::point_fields(&row, id)?);
         }
 
-        Ok(mappings)
+        self.write_csv(dir.join(format!("{kind}.csv")), &POINT_CSV_HEADERS, &points)?;
+        result
+            .files_exported
+            .push(format!("{channel_id}/{kind}.csv"));
+        result.records_exported += points.len();
+        if !mappings.is_empty() {
+            // Optional fields may first appear on any point in the channel.
+            let mut keys: BTreeSet<_> = mappings
+                .iter()
+                .flat_map(|row| row.keys().map(String::as_str))
+                .collect();
+            keys.remove("point_id");
+            let headers: Vec<_> = std::iter::once("point_id").chain(keys).collect();
+            std::fs::create_dir_all(dir.join("mapping"))?;
+            let file = format!("mapping/{kind}_mapping.csv");
+            self.write_csv(dir.join(&file), &headers, &mappings)?;
+            result.files_exported.push(format!("{channel_id}/{file}"));
+            result.records_exported += mappings.len();
+        }
+        Ok(())
     }
 
-    // Helper methods for automation export
-    async fn export_automation_config(&self) -> Result<AutomationConfig> {
-        let mut config = AutomationConfig::default();
-
-        let rows = sqlx::query("SELECT key, value FROM service_config")
-            .fetch_all(&self.pool)
-            .await?;
-
-        for row in rows {
-            let key: String = row.try_get("key")?;
-            let value: String = row.try_get("value")?;
-
-            match key.as_str() {
-                "service_name" => config.service.name = value,
-                "api_host" => config.api.host = value,
-                "service.port" | "api_port" | "port" => {
-                    config.api.port = value.parse().unwrap_or(common::service_ports::IO_PORT)
-                },
-                _ => {},
+    fn point_fields(row: &SqliteRow, id: String) -> Result<HashMap<String, String>> {
+        let mut fields = HashMap::from([
+            ("point_id".into(), id),
+            ("signal_name".into(), row.try_get("signal_name")?),
+        ]);
+        for key in ["scale", "offset"] {
+            if let Ok(value) = row.try_get::<f64, _>(key) {
+                fields.insert(key.into(), value.to_string());
             }
         }
-
-        Ok(config)
-    }
-
-    /// The Kernel export owns no Pack product hierarchy.
-    ///
-    /// Active Pack artifacts are exported by the distribution workflow rather
-    /// than being inferred from an empty built-in compatibility catalog.
-    fn export_products_hierarchy(&self) -> BTreeMap<String, Option<String>> {
-        BTreeMap::new()
+        if let Ok(reverse) = row.try_get::<bool, _>("reverse") {
+            fields.insert("reverse".into(), reverse.to_string());
+        }
+        for key in ["unit", "data_type", "description"] {
+            if let Ok(Some(value)) = row.try_get::<Option<String>, _>(key) {
+                fields.insert(key.into(), value);
+            }
+        }
+        Ok(fields)
     }
 
     async fn export_instances(
@@ -636,35 +540,6 @@ impl ConfigExporter {
         }
 
         Ok(mappings)
-    }
-
-    // Helper methods for rules export
-    async fn export_rules_config(&self) -> Result<RulesConfig> {
-        let mut config = RulesConfig::default();
-
-        let rows = sqlx::query("SELECT key, value FROM service_config")
-            .fetch_all(&self.pool)
-            .await?;
-
-        for row in rows {
-            let key: String = row.try_get("key")?;
-            let value: String = row.try_get("value")?;
-
-            match key.as_str() {
-                "service_name" => config.service.name = value,
-                "api_host" => config.api.host = value,
-                "service.port" | "api_port" | "port" => {
-                    config.api.port = value
-                        .parse()
-                        .unwrap_or(common::service_ports::AUTOMATION_PORT)
-                },
-                // execution_interval and batch_size are deprecated
-                "execution_interval" | "batch_size" => {},
-                _ => {},
-            }
-        }
-
-        Ok(config)
     }
 
     async fn export_rules_list(&self) -> Result<Vec<RuleConfig>> {

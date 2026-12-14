@@ -7,33 +7,24 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use aether_core::PointType;
 use async_trait::async_trait;
 use bytes::{Buf, BytesMut};
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio::net::TcpStream;
 
-use crate::protocols::core::data::{DataBatch, DataPoint, Value};
+use crate::protocols::core::data::DataBatch;
 use crate::protocols::core::diagnostics::AtomicDiagnostics;
 use crate::protocols::core::error::{GatewayError, Result};
 use crate::protocols::core::metadata::{
     DriverMetadata, HasMetadata, ParameterMetadata, ParameterType,
 };
-use crate::protocols::core::point::TransformConfig;
-use crate::protocols::core::traits::{
-    ConnectionState, DataEvent, DataEventReceiver, DataEventSender, Diagnostics, PollResult,
-    data_event_channel,
-};
+use crate::protocols::core::point::PointConfig;
+use crate::protocols::core::traits::{ConnectionState, DataEventReceiver, Diagnostics, PollResult};
 use crate::protocols::runtime::ChannelRuntime;
 
-use super::tcp_terminal_server::{
-    MAX_CONNECTIONS, ReadDeadlines, ReadOutcome, ServerContext, read_bounded, run_accept_loop,
-};
+use super::tcp_terminal_server::{self, ServerContext, TerminalServer};
 
 const FRAME_MARKER: [u8; 2] = [0x23, 0x23];
 const COMMAND_REALTIME: u8 = 0x02;
@@ -158,20 +149,12 @@ pub(crate) fn parse_point_mapping(
     mapping: &serde_json::Value,
     point_type: PointType,
 ) -> Result<Gb32960PointMapping> {
-    serde_json::from_value::<Gb32960PointMapping>(mapping.clone())
+    Gb32960PointMapping::deserialize(mapping)
         .map_err(|error| GatewayError::Config(format!("invalid GB/T 32960 mapping: {error}")))?
         .validate(point_type)
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Gb32960PointConfig {
-    pub(crate) point_id: u32,
-    pub(crate) point_type: PointType,
-    pub(crate) mapping: Gb32960PointMapping,
-    pub(crate) scale: f64,
-    pub(crate) offset: f64,
-    pub(crate) reverse: bool,
-}
+type Gb32960PointConfig = PointConfig<Gb32960PointMapping>;
 
 #[derive(Debug)]
 struct Gb32960Frame {
@@ -185,16 +168,9 @@ struct Gb32960Frame {
 /// Event-driven GB/T 32960 terminal server.
 pub struct Gb32960Channel {
     channel_id: u32,
-    params: Gb32960ParamsConfig,
+    params: Arc<Gb32960ParamsConfig>,
     points: Arc<Vec<Gb32960PointConfig>>,
-    listener: Option<TcpListener>,
-    event_tx: DataEventSender,
-    event_rx: Option<DataEventReceiver>,
-    state: Arc<AtomicU8>,
-    diagnostics: Arc<AtomicDiagnostics>,
-    cancellation: CancellationToken,
-    server_handle: Option<JoinHandle<()>>,
-    deadlines: ReadDeadlines,
+    server: TerminalServer,
 }
 
 impl Gb32960Channel {
@@ -204,71 +180,12 @@ impl Gb32960Channel {
         points: Vec<Gb32960PointConfig>,
     ) -> Result<Self> {
         params.validate()?;
-        let (event_tx, event_rx) = data_event_channel();
         Ok(Self {
             channel_id,
-            params,
+            params: Arc::new(params),
             points: Arc::new(points),
-            listener: None,
-            event_tx,
-            event_rx: Some(event_rx),
-            state: Arc::new(AtomicU8::new(ConnectionState::Disconnected.into())),
-            diagnostics: Arc::new(AtomicDiagnostics::new()),
-            cancellation: CancellationToken::new(),
-            server_handle: None,
-            deadlines: ReadDeadlines::DEFAULT,
+            server: TerminalServer::new(),
         })
-    }
-
-    fn set_state(&self, state: ConnectionState) {
-        self.state.store(state.into(), Ordering::SeqCst);
-        let _ = self.event_tx.try_send(DataEvent::ConnectionChanged(state));
-    }
-
-    /// Cancels the accept loop, waits for it to exit, and releases the socket.
-    async fn release_listener(&mut self) {
-        self.cancellation.cancel();
-        if let Some(handle) = self.server_handle.take() {
-            let _ = handle.await;
-        }
-        self.listener = None;
-    }
-
-    async fn run_server(
-        listener: TcpListener,
-        allowed_vins: Arc<Vec<String>>,
-        points: Arc<Vec<Gb32960PointConfig>>,
-        context: ServerContext,
-        cancellation: CancellationToken,
-        deadlines: ReadDeadlines,
-    ) {
-        let event_tx = context.event_tx.clone();
-        let diagnostics = Arc::clone(&context.diagnostics);
-        let accept_cancellation = cancellation.clone();
-        run_accept_loop(listener, context, accept_cancellation, move |stream| {
-            let allowed_vins = Arc::clone(&allowed_vins);
-            let points = Arc::clone(&points);
-            let event_tx = event_tx.clone();
-            let diagnostics = Arc::clone(&diagnostics);
-            let cancellation = cancellation.clone();
-            async move {
-                if let Err(error) = handle_connection(
-                    stream,
-                    &allowed_vins,
-                    &points,
-                    &event_tx,
-                    &diagnostics,
-                    &cancellation,
-                    deadlines,
-                )
-                .await
-                {
-                    diagnostics.record_error(error.to_string());
-                    let _ = event_tx.try_send(DataEvent::Error(error.to_string()));
-                }
-            }
-        })
-        .await;
     }
 }
 
@@ -311,29 +228,11 @@ impl ChannelRuntime for Gb32960Channel {
     }
 
     async fn connect(&mut self) -> Result<()> {
-        self.set_state(ConnectionState::Connecting);
-        // Release the socket this channel may still be listening on. Binding
-        // first collides with our own accept loop, and the resulting AddrInUse
-        // strands the channel in Connecting, where every later reconnect
-        // attempt repeats the same collision against the same live listener.
-        self.release_listener().await;
-        let bound = TcpListener::bind(&self.params.bind).await;
-        let listener = match bound {
-            Ok(listener) => listener,
-            Err(error) => {
-                self.set_state(ConnectionState::Error);
-                return Err(GatewayError::Connection(error.to_string()));
-            },
-        };
-        self.listener = Some(listener);
-        self.cancellation = CancellationToken::new();
-        self.set_state(ConnectionState::Connected);
-        Ok(())
+        self.server.connect(&self.params.bind).await
     }
 
     async fn disconnect(&mut self) -> Result<()> {
-        self.release_listener().await;
-        self.set_state(ConnectionState::Disconnected);
+        self.server.disconnect().await;
         Ok(())
     }
 
@@ -342,103 +241,58 @@ impl ChannelRuntime for Gb32960Channel {
     }
 
     fn take_event_receiver(&mut self) -> Option<DataEventReceiver> {
-        self.event_rx.take()
+        self.server.take_event_receiver()
     }
 
     async fn start_events(&mut self) -> Result<()> {
-        if self
-            .server_handle
-            .as_ref()
-            .is_some_and(|handle| !handle.is_finished())
-        {
-            return Ok(());
-        }
-        let listener = self.listener.take().ok_or(GatewayError::NotConnected)?;
-        self.server_handle = Some(tokio::spawn(Self::run_server(
-            listener,
-            Arc::new(self.params.allowed_vins.clone()),
-            Arc::clone(&self.points),
-            ServerContext {
-                state: Arc::clone(&self.state),
-                event_tx: self.event_tx.clone(),
-                diagnostics: Arc::clone(&self.diagnostics),
-                max_connections: MAX_CONNECTIONS,
-            },
-            self.cancellation.clone(),
-            self.deadlines,
-        )));
-        Ok(())
+        let params = Arc::clone(&self.params);
+        let points = Arc::clone(&self.points);
+        self.server.start_events(move |stream, context| {
+            handle_connection(stream, Arc::clone(&params), Arc::clone(&points), context)
+        })
     }
 
     async fn stop_events(&mut self) -> Result<()> {
-        self.cancellation.cancel();
-        if let Some(handle) = self.server_handle.take() {
-            let _ = handle.await;
-        }
+        self.server.stop_events().await;
         Ok(())
     }
 
     async fn diagnostics(&self) -> Result<Diagnostics> {
-        let snapshot = self.diagnostics.snapshot();
-        Ok(Diagnostics {
-            protocol: "gb32960".to_owned(),
-            connection_state: self.connection_state(),
-            read_count: snapshot.read_count,
-            write_count: snapshot.write_count,
-            error_count: snapshot.error_count,
-            last_error: snapshot.last_error,
-            extra: serde_json::json!({
-                "channel_id": self.channel_id,
-                "bind": self.params.bind,
+        Ok(self.server.diagnostics(
+            "gb32960",
+            serde_json::json!({
+                "channel_id":self.channel_id,
+                "bind":self.params.bind,
                 "allowed_vin_count": self.params.allowed_vins.len(),
-                "point_count": self.points.len()
+                "point_count":self.points.len()
             }),
-        })
+        ))
     }
 
     fn connection_state(&self) -> ConnectionState {
-        ConnectionState::from(self.state.load(Ordering::SeqCst))
+        self.server.connection_state()
     }
 }
 
 async fn handle_connection(
     mut stream: TcpStream,
-    allowed_vins: &[String],
-    points: &[Gb32960PointConfig],
-    event_tx: &DataEventSender,
-    diagnostics: &AtomicDiagnostics,
-    cancellation: &CancellationToken,
-    deadlines: ReadDeadlines,
+    params: Arc<Gb32960ParamsConfig>,
+    points: Arc<Vec<Gb32960PointConfig>>,
+    context: Arc<ServerContext>,
 ) -> Result<()> {
     let mut buffer = BytesMut::with_capacity(4_096);
     let mut allow_listed = false;
-    loop {
-        let outcome = read_bounded(
+    while context
+        .read(
             &mut stream,
             &mut buffer,
-            deadlines,
             allow_listed,
-            cancellation,
+            "GB/T 32960 terminal held a connection without reporting a VIN",
         )
-        .await?;
-        match outcome {
-            ReadOutcome::Bytes => {},
-            ReadOutcome::Closed => return Ok(()),
-            // A vehicle that reported and then went quiet is an ordinary loss
-            // of coverage. One that never named an allowed VIN is a peer
-            // occupying a connection slot it never earned, so say so.
-            ReadOutcome::TimedOut => {
-                return if allow_listed {
-                    Ok(())
-                } else {
-                    Err(GatewayError::Protocol(
-                        "GB/T 32960 terminal held a connection without reporting a VIN".to_owned(),
-                    ))
-                };
-            },
-        }
+        .await?
+    {
         while let Some(frame) = decode_next_frame(&mut buffer)? {
-            if !allowed_vins.iter().any(|vin| vin == &frame.vin) {
+            if !params.allowed_vins.iter().any(|vin| vin == &frame.vin) {
                 return Err(GatewayError::Protocol(format!(
                     "GB/T 32960 terminal VIN {} is not allowed",
                     frame.vin
@@ -454,20 +308,13 @@ async fn handle_connection(
             if matches!(frame.command, COMMAND_REALTIME | COMMAND_REISSUE) && frame.response == 0xfe
             {
                 let values = decode_report(&frame.data)?;
-                let batch = project_points(points, &values, diagnostics);
-                if !batch.is_empty() {
-                    diagnostics.add_read(batch.len() as u64);
-                    let _ = event_tx.try_send(DataEvent::DataUpdate(batch));
-                }
+                context.publish(project_points(&points, &values, &context.diagnostics));
             }
             let acknowledgement = encode_ack(&frame)?;
-            stream
-                .write_all(&acknowledgement)
-                .await
-                .map_err(GatewayError::Io)?;
-            diagnostics.inc_write();
+            context.reply(&mut stream, &acknowledgement).await?;
         }
     }
+    Ok(())
 }
 
 fn decode_next_frame(buffer: &mut BytesMut) -> Result<Option<Gb32960Frame>> {
@@ -846,31 +693,9 @@ fn project_points(
     values: &HashMap<FieldKey, f64>,
     diagnostics: &AtomicDiagnostics,
 ) -> DataBatch {
-    let mut batch = DataBatch::with_capacity(points.len());
-    for point in points {
-        let Some(raw) = values.get(&(point.mapping.field, point.mapping.motor_index)) else {
-            continue;
-        };
-        let value = if point.point_type == PointType::Signal {
-            Value::Bool(if point.reverse {
-                *raw == 0.0
-            } else {
-                *raw != 0.0
-            })
-        } else {
-            let transformed = TransformConfig::linear(point.scale, point.offset).apply(*raw);
-            if !transformed.is_finite() {
-                diagnostics.record_error(format!(
-                    "GB/T 32960 point {} transformed to a non-finite value",
-                    point.point_id
-                ));
-                continue;
-            }
-            Value::Float(transformed)
-        };
-        batch.add(DataPoint::new(point.point_id, point.point_type, value));
-    }
-    batch
+    tcp_terminal_server::project_points("GB/T 32960", points, diagnostics, |address| {
+        values.get(&(address.field, address.motor_index)).copied()
+    })
 }
 
 fn be_u16(bytes: &[u8]) -> u16 {
@@ -882,327 +707,4 @@ fn be_u32(bytes: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::AsyncReadExt;
-    use tokio::time::{Duration, timeout};
-
-    const VIN: &str = "LTEST000000000001";
-
-    #[test]
-    fn point_projection_matches_the_shared_transform() {
-        // Every adapter has to agree with TransformConfig bit for bit; a fused
-        // multiply-add rounds once where the shared transform rounds twice, so
-        // the same point read through two adapters would not compare equal.
-        let (raw, scale, offset) = (0.1_f64, 0.1_f64, -0.01_f64);
-        assert_ne!(
-            raw.mul_add(scale, offset),
-            TransformConfig::linear(scale, offset).apply(raw),
-            "pick constants that actually distinguish the two formulas"
-        );
-        let points = vec![Gb32960PointConfig {
-            point_id: 3,
-            point_type: PointType::Telemetry,
-            mapping: Gb32960PointMapping {
-                field: Gb32960Field::SpeedKmh,
-                motor_index: None,
-            },
-            scale,
-            offset,
-            reverse: false,
-        }];
-        let values = HashMap::from([((Gb32960Field::SpeedKmh, None), raw)]);
-
-        let batch = project_points(&points, &values, &AtomicDiagnostics::new());
-
-        assert_eq!(
-            batch.iter().next().expect("point").value,
-            Value::Float(TransformConfig::linear(scale, offset).apply(raw))
-        );
-    }
-
-    #[test]
-    fn one_unrepresentable_point_does_not_cost_the_rest_of_the_report() {
-        // Failing the batch used to drop the vehicle's connection, so a single
-        // misconfigured scale silently cost every other point on that vehicle.
-        let point = |point_id, scale, offset| Gb32960PointConfig {
-            point_id,
-            point_type: PointType::Telemetry,
-            mapping: Gb32960PointMapping {
-                field: Gb32960Field::SpeedKmh,
-                motor_index: None,
-            },
-            scale,
-            offset,
-            reverse: false,
-        };
-        let points = vec![point(1, f64::MAX, f64::MAX), point(2, 1.0, 0.0)];
-        let values = HashMap::from([((Gb32960Field::SpeedKmh, None), 50.0)]);
-        let diagnostics = AtomicDiagnostics::new();
-
-        let batch = project_points(&points, &values, &diagnostics);
-
-        let survivor = batch.iter().next().expect("the healthy point survives");
-        assert_eq!(survivor.id, 2);
-        assert_eq!(survivor.value, Value::Float(50.0));
-        assert_eq!(batch.len(), 1);
-        assert_eq!(diagnostics.error_count(), 1);
-    }
-
-    /// Binds an ephemeral port and hands it back so a channel can claim it.
-    async fn free_port() -> String {
-        let probe = TcpListener::bind("127.0.0.1:0").await.expect("probe");
-        let address = probe.local_addr().expect("address");
-        drop(probe);
-        address.to_string()
-    }
-
-    fn channel_on(bind: &str) -> Gb32960Channel {
-        Gb32960Channel::new(
-            Gb32960ParamsConfig {
-                bind: bind.to_owned(),
-                allowed_vins: vec![VIN.to_owned()],
-            },
-            1,
-            vec![Gb32960PointConfig {
-                point_id: 7,
-                point_type: PointType::Telemetry,
-                mapping: Gb32960PointMapping {
-                    field: Gb32960Field::SpeedKmh,
-                    motor_index: None,
-                },
-                scale: 1.0,
-                offset: 0.0,
-                reverse: false,
-            }],
-        )
-        .expect("channel")
-    }
-
-    fn realtime_report() -> Vec<u8> {
-        let mut report = vec![24, 1, 2, 3, 4, 5, 0x01];
-        report.extend_from_slice(&[
-            1, 2, 3, 0x01, 0xf4, 0, 0, 0x30, 0x39, 0x0e, 0x74, 0x27, 0x74, 80, 1, 4, 0, 100, 50, 1,
-        ]);
-        report
-    }
-
-    async fn next_data_update(receiver: &mut DataEventReceiver) -> DataBatch {
-        loop {
-            let event = timeout(Duration::from_secs(5), receiver.recv())
-                .await
-                .expect("event timeout")
-                .expect("event");
-            if let DataEvent::DataUpdate(batch) = event {
-                return batch;
-            }
-        }
-    }
-
-    #[test]
-    fn frame_streaming_decoder_validates_bcc_and_preserves_remainder() {
-        let frame =
-            encode_frame(COMMAND_REALTIME, 0xfe, VIN, ENCRYPTION_NONE, &[1, 2, 3]).expect("frame");
-        let mut buffer = BytesMut::from(&[&[0x00][..], &frame[..], &frame[..10]].concat()[..]);
-        let decoded = decode_next_frame(&mut buffer)
-            .expect("decode")
-            .expect("frame");
-        assert_eq!(decoded.vin, VIN);
-        assert_eq!(decoded.data, [1, 2, 3]);
-        assert_eq!(buffer.len(), 10);
-    }
-
-    #[test]
-    fn vehicle_and_position_blocks_decode_engineering_units() {
-        let mut data = vec![24, 1, 2, 3, 4, 5];
-        data.extend_from_slice(&[
-            0x01, 1, 2, 3, 0x01, 0xf4, 0, 0, 0x30, 0x39, 0x0e, 0x74, 0x27, 0x74, 80, 1, 4, 0, 100,
-            50, 1,
-        ]);
-        data.extend_from_slice(&[0x05, 0, 0x06, 0x2f, 0x5e, 0x80, 0x01, 0xd7, 0x84, 0x00]);
-        let values = decode_report(&data).expect("report");
-        assert_eq!(values[&(Gb32960Field::SpeedKmh, None)], 50.0);
-        assert_eq!(values[&(Gb32960Field::MileageKm, None)], 1234.5);
-        assert_eq!(values[&(Gb32960Field::TotalCurrentA, None)], 10.0);
-        assert_eq!(values[&(Gb32960Field::Longitude, None)], 103.76768);
-        assert_eq!(values[&(Gb32960Field::Latitude, None)], 30.901248);
-    }
-
-    #[test]
-    fn motor_mapping_requires_an_index() {
-        let mapping = serde_json::json!({"field": "drive_motor_speed_rpm"});
-        assert!(parse_point_mapping(&mapping, PointType::Telemetry).is_err());
-        let mapping = serde_json::json!({
-            "field": "drive_motor_speed_rpm",
-            "motor_index": 0
-        });
-        assert!(parse_point_mapping(&mapping, PointType::Telemetry).is_ok());
-        assert!(parse_point_mapping(&mapping, PointType::Control).is_err());
-    }
-
-    #[test]
-    fn a_channel_accepts_exactly_one_vehicle() {
-        // Points name a report field and nothing else, so two allow-listed
-        // vehicles would write the same point IDs and the later report would
-        // overwrite the earlier one with another vehicle's readings.
-        let config = |vins: serde_json::Value| -> Gb32960ParamsConfig {
-            serde_json::from_value(serde_json::json!({ "allowed_vins": vins })).expect("decode")
-        };
-
-        let missing = config(serde_json::json!([]));
-        assert_eq!(missing.bind, DEFAULT_BIND);
-        assert!(missing.validate().is_err());
-
-        config(serde_json::json!([VIN]))
-            .validate()
-            .expect("one vehicle per channel is the supported shape");
-
-        let two = config(serde_json::json!([VIN, "LTEST000000000002"]));
-        let error = two.validate().expect_err("two vehicles must be refused");
-        assert!(
-            error.to_string().contains("its own channel"),
-            "the error must say what to do instead: {error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn tcp_connection_projects_an_allow_listed_report_to_events() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
-        let allowed = vec![VIN.to_owned()];
-        let points = vec![Gb32960PointConfig {
-            point_id: 7,
-            point_type: PointType::Telemetry,
-            mapping: Gb32960PointMapping {
-                field: Gb32960Field::SpeedKmh,
-                motor_index: None,
-            },
-            scale: 1.0,
-            offset: 0.0,
-            reverse: false,
-        }];
-        let (event_tx, mut event_rx) = data_event_channel();
-        let diagnostics = Arc::new(AtomicDiagnostics::new());
-        let cancellation = CancellationToken::new();
-        let server_cancellation = cancellation.clone();
-        let server_diagnostics = Arc::clone(&diagnostics);
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            handle_connection(
-                stream,
-                &allowed,
-                &points,
-                &event_tx,
-                &server_diagnostics,
-                &server_cancellation,
-                ReadDeadlines::DEFAULT,
-            )
-            .await
-        });
-
-        let mut client = TcpStream::connect(address).await.expect("client");
-        let mut report = vec![24, 1, 2, 3, 4, 5, 0x01];
-        report.extend_from_slice(&[
-            1, 2, 3, 0x01, 0xf4, 0, 0, 0x30, 0x39, 0x0e, 0x74, 0x27, 0x74, 80, 1, 4, 0, 100, 50, 1,
-        ]);
-        let frame =
-            encode_frame(COMMAND_REALTIME, 0xfe, VIN, ENCRYPTION_NONE, &report).expect("frame");
-        client.write_all(&frame).await.expect("send");
-
-        let event = timeout(Duration::from_secs(1), event_rx.recv())
-            .await
-            .expect("event timeout")
-            .expect("event");
-        let DataEvent::DataUpdate(batch) = event else {
-            panic!("expected data event");
-        };
-        let point = batch.iter().next().expect("point");
-        assert_eq!(point.id, 7);
-        assert_eq!(point.value, Value::Float(50.0));
-
-        cancellation.cancel();
-        drop(client);
-        server.await.expect("server task").expect("connection");
-        assert_eq!(diagnostics.read_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn connect_reclaims_the_port_its_own_listener_still_holds() {
-        // The supervisor reconnects by calling connect() again. Binding before
-        // releasing the live listener returns AddrInUse against ourselves, and
-        // because connect() has already moved the channel out of Connected,
-        // every later attempt collides the same way: a permanent zombie.
-        let bind = free_port().await;
-        let mut channel = channel_on(&bind);
-        let mut events = channel.take_event_receiver().expect("receiver");
-        channel.connect().await.expect("first connect");
-        channel.start_events().await.expect("start events");
-
-        channel
-            .connect()
-            .await
-            .expect("connect must reclaim the port this channel is listening on");
-        channel.start_events().await.expect("restart events");
-
-        // Rebinding is only half the job: the rebuilt server has to serve.
-        let mut terminal = TcpStream::connect(&bind).await.expect("terminal");
-        let frame = encode_frame(
-            COMMAND_REALTIME,
-            0xfe,
-            VIN,
-            ENCRYPTION_NONE,
-            &realtime_report(),
-        )
-        .expect("frame");
-        terminal.write_all(&frame).await.expect("send");
-        let batch = next_data_update(&mut events).await;
-        assert_eq!(
-            batch.iter().next().expect("point").value,
-            Value::Float(50.0)
-        );
-
-        drop(terminal);
-        channel.disconnect().await.expect("disconnect");
-    }
-
-    #[tokio::test]
-    async fn a_failed_bind_leaves_a_state_the_supervisor_will_retry() {
-        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let bind = occupied.local_addr().expect("address").to_string();
-        let mut channel = channel_on(&bind);
-
-        assert!(channel.connect().await.is_err());
-        assert!(
-            !channel.connection_state().is_connected(),
-            "a channel left on Connecting is never rebuilt"
-        );
-        assert_eq!(channel.connection_state(), ConnectionState::Error);
-    }
-
-    #[tokio::test]
-    async fn a_terminal_that_never_names_an_allowed_vin_loses_its_connection() {
-        // Without this bound a peer needs no VIN at all to pin a connection
-        // slot open: it just opens a socket and says nothing.
-        let bind = free_port().await;
-        let mut channel = channel_on(&bind);
-        channel.deadlines = ReadDeadlines::new(Duration::from_millis(50), Duration::from_secs(600));
-        channel.connect().await.expect("connect");
-        channel.start_events().await.expect("start events");
-
-        let mut silent = TcpStream::connect(&bind).await.expect("terminal");
-        let mut scratch = [0_u8; 1];
-        let read = timeout(Duration::from_secs(5), silent.read(&mut scratch))
-            .await
-            .expect("silent peer must be dropped at its deadline");
-        assert_eq!(read.expect("read"), 0, "silent peer must see EOF");
-        assert!(
-            channel
-                .diagnostics
-                .last_error()
-                .is_some_and(|error| error.contains("without reporting a VIN")),
-            "an unearned connection slot must be visible to an operator"
-        );
-
-        channel.disconnect().await.expect("disconnect");
-    }
-}
+mod tests;

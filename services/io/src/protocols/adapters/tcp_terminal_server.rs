@@ -13,18 +13,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use aether_core::PointType;
 use bytes::BytesMut;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::protocols::core::data::{DataBatch, DataPoint, Value};
 use crate::protocols::core::diagnostics::AtomicDiagnostics;
 use crate::protocols::core::error::{GatewayError, Result};
-use crate::protocols::core::traits::{ConnectionState, DataEvent, DataEventSender};
+use crate::protocols::core::point::PointConfig;
+use crate::protocols::core::traits::{
+    ConnectionState, DataEvent, DataEventReceiver, DataEventSender, Diagnostics, data_event_channel,
+};
 
 /// Concurrent terminal connections one server channel will hold open.
-pub(super) const MAX_CONNECTIONS: usize = 64;
+const MAX_CONNECTIONS: usize = 64;
 
 /// How long a terminal that has proven its identity may stay silent.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -62,31 +68,214 @@ impl ReadDeadlines {
     }
 }
 
-/// What the accept loop needs in order to report its own death.
+/// Each connection keeps the cancellation token of the listener that accepted it.
+#[derive(Clone)]
 pub(super) struct ServerContext {
-    pub(super) state: Arc<AtomicU8>,
-    pub(super) event_tx: DataEventSender,
+    state: Arc<AtomicU8>,
+    event_tx: DataEventSender,
     pub(super) diagnostics: Arc<AtomicDiagnostics>,
-    pub(super) max_connections: usize,
+    max_connections: usize,
+    pub(super) cancellation: CancellationToken,
+    deadlines: ReadDeadlines,
+}
+
+impl ServerContext {
+    pub(super) fn new(max_connections: usize) -> (Self, DataEventReceiver) {
+        let (event_tx, event_rx) = data_event_channel();
+        (
+            Self {
+                state: Arc::new(AtomicU8::new(ConnectionState::Disconnected.into())),
+                event_tx,
+                diagnostics: Arc::new(AtomicDiagnostics::new()),
+                max_connections,
+                cancellation: CancellationToken::new(),
+                deadlines: ReadDeadlines::DEFAULT,
+            },
+            event_rx,
+        )
+    }
+
+    fn set_state(&self, state: ConnectionState) {
+        self.state.store(state.into(), Ordering::SeqCst);
+        let _ = self.event_tx.try_send(DataEvent::ConnectionChanged(state));
+    }
+
+    fn report_error(&self, error: String) {
+        self.diagnostics.record_error(error.clone());
+        let _ = self.event_tx.try_send(DataEvent::Error(error));
+    }
+
+    pub(super) fn publish(&self, batch: DataBatch) {
+        if !batch.is_empty() {
+            self.diagnostics.add_read(batch.len() as u64);
+            let _ = self.event_tx.try_send(DataEvent::DataUpdate(batch));
+        }
+    }
+
+    pub(super) async fn reply(&self, stream: &mut TcpStream, bytes: &[u8]) -> Result<()> {
+        stream.write_all(bytes).await?;
+        self.diagnostics.inc_write();
+        Ok(())
+    }
+
+    pub(super) async fn read(
+        &self,
+        stream: &mut TcpStream,
+        buffer: &mut BytesMut,
+        identified: bool,
+        timeout_error: &str,
+    ) -> Result<bool> {
+        match read_bounded(
+            stream,
+            buffer,
+            self.deadlines,
+            identified,
+            &self.cancellation,
+        )
+        .await?
+        {
+            ReadOutcome::Bytes => Ok(true),
+            ReadOutcome::TimedOut if !identified => {
+                Err(GatewayError::Protocol(timeout_error.to_owned()))
+            },
+            ReadOutcome::TimedOut | ReadOutcome::Closed => Ok(false),
+        }
+    }
+}
+
+/// The channel owns the listener and receiver. Connection tasks only get the context.
+pub(super) struct TerminalServer {
+    context: ServerContext,
+    listener: Option<TcpListener>,
+    event_rx: Option<DataEventReceiver>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl TerminalServer {
+    pub(super) fn new() -> Self {
+        let (context, events) = ServerContext::new(MAX_CONNECTIONS);
+        Self {
+            context,
+            listener: None,
+            event_rx: Some(events),
+            task: None,
+        }
+    }
+
+    pub(super) fn take_event_receiver(&mut self) -> Option<DataEventReceiver> {
+        self.event_rx.take()
+    }
+
+    pub(super) async fn connect(&mut self, bind: &str) -> Result<()> {
+        self.context.set_state(ConnectionState::Connecting);
+        // A supervisor can reconnect without disconnecting first. Release both
+        // the running accept loop and any not-yet-started listener before bind.
+        self.release_listener().await;
+        let listener = TcpListener::bind(bind).await.map_err(|error| {
+            self.context.set_state(ConnectionState::Error);
+            GatewayError::Connection(error.to_string())
+        })?;
+        self.listener = Some(listener);
+        self.context.cancellation = CancellationToken::new();
+        self.context.set_state(ConnectionState::Connected);
+        Ok(())
+    }
+
+    async fn release_listener(&mut self) {
+        self.stop_events().await;
+        self.listener = None;
+    }
+
+    pub(super) async fn disconnect(&mut self) {
+        self.release_listener().await;
+        self.context.set_state(ConnectionState::Disconnected);
+    }
+
+    pub(super) fn start_events<F, Fut>(&mut self, handle: F) -> Result<()>
+    where
+        F: Fn(TcpStream, Arc<ServerContext>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        if self.task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return Ok(());
+        }
+        let listener = self.listener.take().ok_or(GatewayError::NotConnected)?;
+        self.task = Some(tokio::spawn(run_accept_loop(
+            listener,
+            self.context.clone(),
+            handle,
+        )));
+        Ok(())
+    }
+
+    pub(super) async fn stop_events(&mut self) {
+        self.context.cancellation.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+
+    pub(super) fn connection_state(&self) -> ConnectionState {
+        ConnectionState::from(self.context.state.load(Ordering::SeqCst))
+    }
+
+    pub(super) fn diagnostics(&self, protocol: &str, extra: serde_json::Value) -> Diagnostics {
+        let snapshot = self.context.diagnostics.snapshot();
+        Diagnostics {
+            protocol: protocol.to_owned(),
+            connection_state: self.connection_state(),
+            read_count: snapshot.read_count,
+            write_count: snapshot.write_count,
+            error_count: snapshot.error_count,
+            last_error: snapshot.last_error,
+            extra,
+        }
+    }
+}
+
+pub(super) fn project_points<A>(
+    protocol: &str,
+    points: &[PointConfig<A>],
+    diagnostics: &AtomicDiagnostics,
+    lookup: impl Fn(&A) -> Option<f64>,
+) -> DataBatch {
+    let mut batch = DataBatch::with_capacity(points.len());
+    for point in points {
+        let Some(raw) = lookup(&point.address) else {
+            continue;
+        };
+        let value = if point.point_type == PointType::Signal {
+            Value::Bool(point.transform.apply_bool(raw != 0.0))
+        } else {
+            let transformed = point.transform.apply(raw);
+            if !transformed.is_finite() {
+                diagnostics.record_error(format!(
+                    "{protocol} point {} transformed to a non-finite value",
+                    point.id
+                ));
+                continue;
+            }
+            Value::Float(transformed)
+        };
+        batch.add(DataPoint::new(point.id, point.point_type, value));
+    }
+    batch
 }
 
 /// Accepts terminal connections until cancelled or until accept fails fatally.
 ///
 /// `handle` owns everything one connection needs; the loop only bounds how
 /// many of them may run at once.
-pub(super) async fn run_accept_loop<F, Fut>(
-    listener: TcpListener,
-    context: ServerContext,
-    cancellation: CancellationToken,
-    handle: F,
-) where
-    F: Fn(TcpStream) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+async fn run_accept_loop<F, Fut>(listener: TcpListener, context: ServerContext, handle: F)
+where
+    F: Fn(TcpStream, Arc<ServerContext>) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
 {
+    let context = Arc::new(context);
     let slots = Arc::new(Semaphore::new(context.max_connections));
     loop {
         tokio::select! {
-            _ = cancellation.cancelled() => return,
+            _ = context.cancellation.cancelled() => return,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _peer)) => {
                     // Refusing at the door is what keeps one hostile peer from
@@ -97,9 +286,12 @@ pub(super) async fn run_accept_loop<F, Fut>(
                             .record_error("terminal refused: connection limit reached");
                         continue;
                     };
-                    let connection = handle(stream);
+                    let connection = handle(stream, Arc::clone(&context));
+                    let context = Arc::clone(&context);
                     tokio::spawn(async move {
-                        connection.await;
+                        if let Err(error) = connection.await {
+                            context.report_error(error.to_string());
+                        }
                         drop(slot);
                     });
                 },
@@ -130,24 +322,14 @@ const fn accept_error_is_fatal(kind: ErrorKind) -> bool {
 
 /// Publishes the accept loop's death so the channel supervisor can rebuild it.
 fn report_server_failure(context: &ServerContext, error: &str) {
-    context.diagnostics.record_error(error.to_owned());
-    let _ = context
-        .event_tx
-        .try_send(DataEvent::Error(error.to_owned()));
-    // The supervisor decides to reconnect from `connection_state()`. A dead
-    // accept loop that left the state on Connected produced a channel that
-    // reported healthy forever and never accepted another terminal again.
-    context
-        .state
-        .store(ConnectionState::Error.into(), Ordering::SeqCst);
-    let _ = context
-        .event_tx
-        .try_send(DataEvent::ConnectionChanged(ConnectionState::Error));
+    context.report_error(error.to_owned());
+    // A dead listener must become visible to the reconnect supervisor.
+    context.set_state(ConnectionState::Error);
 }
 
 /// Why a bounded read stopped.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ReadOutcome {
+enum ReadOutcome {
     /// The peer delivered bytes into the buffer.
     Bytes,
     /// The peer closed, or the channel is shutting down.
@@ -157,7 +339,7 @@ pub(super) enum ReadOutcome {
 }
 
 /// Reads into `buffer` under the deadline this connection has earned.
-pub(super) async fn read_bounded(
+async fn read_bounded(
     stream: &mut TcpStream,
     buffer: &mut BytesMut,
     deadlines: ReadDeadlines,
@@ -179,22 +361,141 @@ pub(super) async fn read_bounded(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::protocols::core::traits::{DataEventReceiver, data_event_channel};
-    use tokio::io::AsyncWriteExt;
+    use crate::protocols::runtime::ChannelRuntime;
+    use anyhow::Context;
+    use tokio::time::timeout;
+
+    pub(crate) async fn free_port() -> anyhow::Result<String> {
+        let probe = TcpListener::bind("127.0.0.1:0").await?;
+        Ok(probe.local_addr()?.to_string())
+    }
+
+    pub(crate) async fn reconnect(
+        channel: &mut impl ChannelRuntime,
+    ) -> anyhow::Result<DataEventReceiver> {
+        let events = channel.take_event_receiver().context("event receiver")?;
+        channel.connect().await?;
+        channel.start_events().await?;
+        // The supervisor may reconnect directly, while the old listener is still active.
+        channel.connect().await.context("reclaim listener")?;
+        channel.start_events().await?;
+        Ok(events)
+    }
+
+    pub(crate) async fn next_data_update(
+        receiver: &mut DataEventReceiver,
+    ) -> anyhow::Result<DataBatch> {
+        loop {
+            let event = timeout(Duration::from_secs(5), receiver.recv())
+                .await?
+                .context("event")?;
+            if let DataEvent::DataUpdate(batch) = event {
+                return Ok(batch);
+            }
+        }
+    }
+
+    pub(crate) async fn check_bind_failure<C: ChannelRuntime>(
+        make_channel: fn(&str) -> Result<C>,
+    ) -> anyhow::Result<()> {
+        let occupied = TcpListener::bind("127.0.0.1:0").await?;
+        let mut channel = make_channel(&occupied.local_addr()?.to_string())?;
+        assert!(channel.connect().await.is_err());
+        assert!(
+            !channel.connection_state().is_connected(),
+            "a channel left on Connecting is never rebuilt"
+        );
+        assert_eq!(channel.connection_state(), ConnectionState::Error);
+        Ok(())
+    }
+
+    pub(crate) fn short_deadline(server: &mut TerminalServer) {
+        server.context.deadlines =
+            ReadDeadlines::new(Duration::from_millis(50), Duration::from_secs(600));
+    }
+
+    pub(crate) async fn check_silent_peer(
+        mut channel: impl ChannelRuntime,
+        bind: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        channel.connect().await?;
+        channel.start_events().await?;
+        let mut peer = TcpStream::connect(bind).await?;
+        let mut scratch = [0_u8; 1];
+        let read = timeout(Duration::from_secs(5), peer.read(&mut scratch)).await??;
+        assert_eq!(read, 0, "silent peer must see EOF");
+        assert!(
+            channel
+                .diagnostics()
+                .await?
+                .last_error
+                .is_some_and(|error| error.contains(reason)),
+            "an unearned connection slot must be visible to an operator"
+        );
+        channel.disconnect().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn check_lifecycle(
+        mut channel: impl ChannelRuntime,
+        protocol: &str,
+        count_key: &str,
+    ) -> anyhow::Result<()> {
+        let mut events = channel
+            .take_event_receiver()
+            .ok_or(GatewayError::NotConnected)?;
+        assert!(channel.take_event_receiver().is_none());
+        assert!(channel.is_event_driven());
+        assert!(matches!(
+            channel.start_events().await,
+            Err(GatewayError::NotConnected)
+        ));
+        for _ in 0..2 {
+            channel.connect().await?;
+            channel.start_events().await?;
+            channel.start_events().await?;
+            let diagnostics = channel.diagnostics().await?;
+            assert_eq!(diagnostics.protocol, protocol);
+            assert_eq!(diagnostics.connection_state, ConnectionState::Connected);
+            assert_eq!(
+                diagnostics.extra,
+                serde_json::json!({
+                    "channel_id":1,"bind":"127.0.0.1:0","point_count":1,(count_key):1,
+                })
+            );
+            assert_eq!(
+                (
+                    diagnostics.read_count,
+                    diagnostics.write_count,
+                    diagnostics.error_count
+                ),
+                (0, 0, 0)
+            );
+            channel.stop_events().await?;
+            channel.stop_events().await?;
+            channel.disconnect().await?;
+            for expected in [
+                ConnectionState::Connecting,
+                ConnectionState::Connected,
+                ConnectionState::Disconnected,
+            ] {
+                assert!(
+                    matches!(events.try_recv(), Ok(DataEvent::ConnectionChanged(state)) if state == expected)
+                );
+            }
+        }
+        Ok(())
+    }
 
     fn server_context(max_connections: usize) -> (ServerContext, DataEventReceiver) {
-        let (event_tx, event_rx) = data_event_channel();
-        (
-            ServerContext {
-                state: Arc::new(AtomicU8::new(ConnectionState::Connected.into())),
-                event_tx,
-                diagnostics: Arc::new(AtomicDiagnostics::new()),
-                max_connections,
-            },
-            event_rx,
-        )
+        let (context, events) = ServerContext::new(max_connections);
+        context
+            .state
+            .store(ConnectionState::Connected.into(), Ordering::SeqCst);
+        (context, events)
     }
 
     #[test]
@@ -232,38 +533,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_accept_loop_refuses_peers_past_the_connection_limit() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
+    async fn the_accept_loop_refuses_peers_past_the_connection_limit() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
         let (context, _event_rx) = server_context(2);
         let diagnostics = Arc::clone(&context.diagnostics);
-        let cancellation = CancellationToken::new();
-        let loop_cancellation = cancellation.clone();
+        let cancellation = context.cancellation.clone();
         let server = tokio::spawn(run_accept_loop(
             listener,
             context,
-            loop_cancellation,
-            move |mut stream| async move {
+            move |mut stream, _| async move {
                 // Hold the slot for as long as the peer holds the connection.
                 let mut scratch = [0_u8; 1];
                 while stream.read(&mut scratch).await.unwrap_or(0) > 0 {}
+                Ok(())
             },
         ));
 
         let mut held = Vec::new();
         for _ in 0..2 {
-            let mut client = TcpStream::connect(address).await.expect("client");
-            client.write_all(b"x").await.expect("write");
+            let mut client = TcpStream::connect(address).await?;
+            client.write_all(b"x").await?;
             held.push(client);
         }
         // Both slots are taken only once both handlers have been spawned; the
         // refusal counter is the observable proof the third never got one.
-        let mut refused = TcpStream::connect(address).await.expect("third client");
+        let mut refused = TcpStream::connect(address).await?;
         let mut scratch = [0_u8; 1];
-        let read = tokio::time::timeout(Duration::from_secs(5), refused.read(&mut scratch))
-            .await
-            .expect("refused peer must be closed, not parked");
-        assert_eq!(read.expect("read"), 0, "refused peer must see EOF");
+        let read = tokio::time::timeout(Duration::from_secs(5), refused.read(&mut scratch)).await?;
+        assert_eq!(read?, 0, "refused peer must see EOF");
         assert!(
             diagnostics
                 .last_error()
@@ -272,39 +570,44 @@ mod tests {
         );
 
         cancellation.cancel();
-        server.await.expect("server task");
+        server.await?;
         drop(held);
+        Ok(())
     }
 
-    #[tokio::test]
-    async fn a_silent_peer_is_dropped_at_its_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
-        let deadlines = ReadDeadlines::new(Duration::from_millis(50), Duration::from_secs(600));
+    async fn read_session(
+        deadlines: ReadDeadlines,
+        identified: bool,
+    ) -> anyhow::Result<(TcpStream, JoinHandle<Result<ReadOutcome>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
+            let (mut stream, _) = listener.accept().await?;
             let mut buffer = BytesMut::new();
             read_bounded(
                 &mut stream,
                 &mut buffer,
                 deadlines,
-                false,
+                identified,
                 &CancellationToken::new(),
             )
             .await
         });
-
-        let _client = TcpStream::connect(address).await.expect("client");
-        let outcome = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("deadline must fire without the peer doing anything")
-            .expect("server task")
-            .expect("read");
-        assert_eq!(outcome, ReadOutcome::TimedOut);
+        Ok((TcpStream::connect(address).await?, server))
     }
 
     #[tokio::test]
-    async fn an_identified_peer_keeps_the_longer_deadline() {
+    async fn a_silent_peer_is_dropped_at_its_deadline() -> anyhow::Result<()> {
+        let deadlines = ReadDeadlines::new(Duration::from_millis(50), Duration::from_secs(600));
+        let (_client, server) = read_session(deadlines, false).await?;
+        let read = timeout(Duration::from_secs(5), server).await??;
+        let outcome = read?;
+        assert_eq!(outcome, ReadOutcome::TimedOut);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_identified_peer_keeps_the_longer_deadline() -> anyhow::Result<()> {
         let deadlines = ReadDeadlines::new(Duration::from_millis(50), Duration::from_secs(600));
         assert_eq!(
             deadlines.for_connection(false),
@@ -312,53 +615,20 @@ mod tests {
             "an unproven peer must not hold a slot on the identified bound"
         );
         assert_eq!(deadlines.for_connection(true), Duration::from_secs(600));
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut buffer = BytesMut::new();
-            read_bounded(
-                &mut stream,
-                &mut buffer,
-                deadlines,
-                true,
-                &CancellationToken::new(),
-            )
-            .await
-        });
-
-        let mut client = TcpStream::connect(address).await.expect("client");
+        let (mut client, server) = read_session(deadlines, true).await?;
         tokio::time::sleep(Duration::from_millis(150)).await;
-        client.write_all(b"late").await.expect("write");
-        let outcome = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("identified peer must survive the unidentified bound")
-            .expect("server task")
-            .expect("read");
+        client.write_all(b"late").await?;
+        let read = timeout(Duration::from_secs(5), server).await??;
+        let outcome = read?;
         assert_eq!(outcome, ReadOutcome::Bytes);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn a_closed_peer_reports_a_clean_close() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut buffer = BytesMut::new();
-            read_bounded(
-                &mut stream,
-                &mut buffer,
-                ReadDeadlines::DEFAULT,
-                true,
-                &CancellationToken::new(),
-            )
-            .await
-        });
-
-        let client = TcpStream::connect(address).await.expect("client");
+    async fn a_closed_peer_reports_a_clean_close() -> anyhow::Result<()> {
+        let (client, server) = read_session(ReadDeadlines::DEFAULT, true).await?;
         drop(client);
-        let outcome = server.await.expect("server task").expect("read");
-        assert_eq!(outcome, ReadOutcome::Closed);
+        assert_eq!(server.await??, ReadOutcome::Closed);
+        Ok(())
     }
 }

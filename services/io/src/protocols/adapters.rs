@@ -44,6 +44,9 @@ pub mod dl645;
 #[cfg(feature = "bacnet")]
 pub mod bacnet;
 
+#[cfg(any(feature = "cjt188", feature = "iec101"))]
+mod serial_gateway;
+
 #[cfg(feature = "cjt188")]
 pub mod cjt188;
 

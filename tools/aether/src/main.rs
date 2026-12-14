@@ -360,6 +360,7 @@ fn forbidden_enrollment_token_argument_present() -> bool {
 async fn run(cli: Cli) -> Result<()> {
     let json = cli.json || std::env::var("AETHER_JSON").is_ok();
     let host = cli.host.as_deref();
+    let urls = std::cell::LazyCell::new(|| mcp::BaseUrls::from_api_base(&api_base_url(host)));
 
     // Configure colored output
     if cli.no_color || json {
@@ -471,19 +472,15 @@ async fn run(cli: Cli) -> Result<()> {
 
         // Service management commands (all use the API gateway)
         Commands::Channels { command } => {
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             channels::handle_command(command, &urls.io, json).await?;
         },
         Commands::Models { command } => {
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             models::handle_command(command, &urls.automation, json).await?;
         },
         Commands::Rules { command } => {
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             rules::handle_command(command, &urls.automation, json).await?;
         },
         Commands::Routing { command } => {
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             routing::handle_command(command, &urls.automation, json).await?;
         },
         Commands::Services { command } => {
@@ -514,23 +511,18 @@ async fn run(cli: Cli) -> Result<()> {
             doctor::run_doctor(config_path, db_path, mode, verbose, json).await?;
         },
         Commands::Templates { command } => {
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             templates::handle_command(command, &urls.io, json).await?;
         },
         Commands::Alarms { command } => {
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             alarms::handle_command(command, &urls.alarm, json).await?;
         },
         Commands::Net { command } => {
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             net::handle_command(command, &urls.uplink, json).await?;
         },
         Commands::History { command } => {
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             history::handle_command(command, &urls.history, json).await?;
         },
         Commands::Top => {
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             top::run_top(&urls.io, &urls.automation).await?;
         },
         Commands::RuntimeManifest { path } => {
@@ -578,7 +570,6 @@ async fn run(cli: Cli) -> Result<()> {
                     "warning: --json is ignored for 'mcp' (it always speaks MCP's own JSON-RPC protocol)"
                 );
             }
-            let urls = mcp::BaseUrls::from_api_base(&api_base_url(host));
             let server = mcp::AetherMcp::from_active_pack_config(&urls, allow_write, &config_path)?;
             use rmcp::ServiceExt;
             let running = server.serve(rmcp::transport::stdio()).await?;

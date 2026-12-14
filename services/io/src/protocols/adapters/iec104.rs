@@ -20,7 +20,7 @@
 //! channel.start_data_transfer().await?;
 //!
 //! // Take the runtime's single event receiver
-//! let mut rx = channel.take_event_receiver().expect("event receiver available");
+//! let mut rx = channel.take_event_receiver().ok_or("event receiver already taken")?;
 //! while let Some(event) = rx.recv().await {
 //!     match event {
 //!         DataEvent::DataUpdate(batch) => { /* process data */ }
@@ -32,349 +32,28 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
-use voltage_iec104::{ClientConfig, Cp56Time2a, Iec104Client, Iec104Event};
+use voltage_iec104::{Cp56Time2a, Iec104Client, Iec104Event};
 
 use async_trait::async_trait;
-
-// ============================================================================
-// Default timeout constants for IEC 104
-// ============================================================================
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_T1_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_T2_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_T3_TIMEOUT: Duration = Duration::from_secs(20);
 
 use crate::protocols::core::data::{DataBatch, DataPoint, Value};
 use crate::protocols::core::diagnostics::AtomicDiagnostics;
 use crate::protocols::core::error::{GatewayError, Result};
 use crate::protocols::core::point::PointConfig;
 use crate::protocols::core::traits::{
-    AdjustmentCommand, ConnectionState, ControlCommand, DataEvent, DataEventReceiver,
-    DataEventSender, Diagnostics, PointFailure, PollResult, WriteResult, data_event_channel,
+    ConnectionState, DataEvent, DataEventReceiver, DataEventSender, Diagnostics, PointFailure,
+    PollResult, data_event_channel,
 };
 use crate::protocols::runtime::ChannelRuntime;
-use aether_config::io::MAX_CHANNEL_TIMING_MS;
 use aether_core::PointType;
 use aether_domain::PointQuality;
 
-/// IEC 60870-5-104 information object address owned by this adapter.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct Iec104Address {
-    pub ioa: u32,
-    pub type_id: u8,
-}
+mod config;
 
-impl Iec104Address {
-    pub fn new(ioa: u32, type_id: u8) -> Self {
-        Self { ioa, type_id }
-    }
-}
-
-/// Decode the persisted IEC 104 point mapping owned by this adapter.
-///
-/// Accepted representations are a JSON address string, an object containing
-/// `address`, or the structured `{ "ioa": ..., "type_id": ... }` form.
-pub(crate) fn parse_point_mapping(mapping: &str) -> Result<Iec104Address> {
-    let value: serde_json::Value = serde_json::from_str(mapping)
-        .map_err(|error| GatewayError::Config(format!("invalid IEC 104 point mapping: {error}")))?;
-    parse_point_mapping_value(&value)
-}
-
-/// Decode an IEC 104 point mapping from an already parsed JSON value.
-pub(crate) fn parse_point_mapping_value(mapping: &serde_json::Value) -> Result<Iec104Address> {
-    let values = match mapping {
-        serde_json::Value::String(address) => return parse_point_address(address),
-        serde_json::Value::Object(values) => values,
-        _ => {
-            return Err(GatewayError::Config(
-                "IEC 104 point mapping must be a string or object".to_string(),
-            ));
-        },
-    };
-
-    let allowed_fields = if values.contains_key("address") {
-        &["address"][..]
-    } else {
-        &["ioa", "type_id"][..]
-    };
-    if let Some(field) = values
-        .keys()
-        .find(|field| !allowed_fields.contains(&field.as_str()))
-    {
-        return Err(GatewayError::Config(format!(
-            "unknown IEC 104 point mapping field '{field}'"
-        )));
-    }
-
-    if let Some(address) = values.get("address") {
-        let address = address.as_str().ok_or_else(|| {
-            GatewayError::Config("IEC 104 point 'address' must be a string".to_string())
-        })?;
-        return parse_point_address(address);
-    }
-
-    let ioa = values
-        .get("ioa")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| {
-            GatewayError::Config(
-                "IEC 104 point mapping requires 'address' or numeric 'ioa'".to_string(),
-            )
-        })?;
-    let ioa = u32::try_from(ioa)
-        .map_err(|_| GatewayError::Config("IEC 104 point 'ioa' exceeds u32".to_string()))?;
-    let type_id = match values.get("type_id") {
-        Some(value) => {
-            let value = value.as_u64().ok_or_else(|| {
-                GatewayError::Config("IEC 104 point 'type_id' must be a u8".to_string())
-            })?;
-            u8::try_from(value).map_err(|_| {
-                GatewayError::Config("IEC 104 point 'type_id' exceeds u8".to_string())
-            })?
-        },
-        None => 0,
-    };
-
-    Ok(Iec104Address::new(ioa, type_id))
-}
-
-fn parse_point_address(address: &str) -> Result<Iec104Address> {
-    let (ioa, type_id) = address.split_once(':').unwrap_or((address, ""));
-    let ioa = ioa.trim().parse::<u32>().map_err(|_| {
-        GatewayError::Config(format!("invalid IEC 104 information object address: {ioa}"))
-    })?;
-    let type_id = if type_id.is_empty() {
-        0
-    } else {
-        type_id.trim().parse::<u8>().map_err(|_| {
-            GatewayError::Config(format!("invalid IEC 104 point type ID: {type_id}"))
-        })?
-    };
-    Ok(Iec104Address::new(ioa, type_id))
-}
-
-/// IEC 104 channel configuration.
-#[derive(Debug, Clone)]
-pub struct Iec104ChannelConfig {
-    /// Target address (e.g., "192.168.1.100:2404")
-    pub address: String,
-
-    /// Common address of ASDU (station address)
-    pub common_address: u16,
-
-    /// Connection timeout
-    pub connect_timeout: Duration,
-
-    /// T1 timeout (send/receive APDU)
-    pub t1_timeout: Duration,
-
-    /// T2 timeout (no data acknowledgement)
-    pub t2_timeout: Duration,
-
-    /// T3 timeout (test frame)
-    pub t3_timeout: Duration,
-
-    /// Max unconfirmed I-frames (K parameter)
-    pub k: u16,
-
-    /// Latest ack threshold (W parameter)
-    pub w: u16,
-
-    /// Point configurations (IOA to point mapping)
-    pub points: Vec<PointConfig<Iec104Address>>,
-
-    /// IOA to (point_id, point_type) mapping (built from points)
-    ioa_mapping: HashMap<u32, (u32, PointType)>,
-}
-
-impl Iec104ChannelConfig {
-    /// Create a new configuration.
-    pub fn new(address: impl Into<String>) -> Self {
-        Self {
-            address: address.into(),
-            common_address: 1,
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            t1_timeout: DEFAULT_T1_TIMEOUT,
-            t2_timeout: DEFAULT_T2_TIMEOUT,
-            t3_timeout: DEFAULT_T3_TIMEOUT,
-            k: 12,
-            w: 8,
-            points: Vec::new(),
-            ioa_mapping: HashMap::new(),
-        }
-    }
-
-    /// Set common address.
-    pub fn with_common_address(mut self, addr: u16) -> Self {
-        self.common_address = addr;
-        self
-    }
-
-    /// Set connection timeout.
-    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = timeout;
-        self
-    }
-
-    /// Set T1 timeout.
-    pub fn with_t1_timeout(mut self, timeout: Duration) -> Self {
-        self.t1_timeout = timeout;
-        self
-    }
-
-    /// Set T2 timeout.
-    pub fn with_t2_timeout(mut self, timeout: Duration) -> Self {
-        self.t2_timeout = timeout;
-        self
-    }
-
-    /// Set T3 timeout.
-    pub fn with_t3_timeout(mut self, timeout: Duration) -> Self {
-        self.t3_timeout = timeout;
-        self
-    }
-
-    /// Add point configurations.
-    pub fn with_points(mut self, points: Vec<PointConfig<Iec104Address>>) -> Self {
-        // Build IOA mapping from point configs (includes point_type for DataPoint creation)
-        for point in &points {
-            self.ioa_mapping
-                .insert(point.address.ioa, (point.id, point.point_type));
-        }
-        self.points = points;
-        self
-    }
-
-    /// Build voltage_iec104 ClientConfig.
-    fn to_client_config(&self) -> ClientConfig {
-        let mut config = ClientConfig::new(&self.address)
-            .connect_timeout(self.connect_timeout)
-            .t1_timeout(self.t1_timeout)
-            .t2_timeout(self.t2_timeout)
-            .t3_timeout(self.t3_timeout);
-        config.k = self.k;
-        config.w = self.w;
-        config
-    }
-}
-
-/// IEC 104 channel parameters for JSON configuration.
-///
-/// This is a serde-friendly version of the configuration that can be
-/// deserialized from JSON and converted to `Iec104ChannelConfig`.
-///
-/// # Example JSON
-///
-/// ```json
-/// {
-///     "address": "192.168.1.100:2404",
-///     "common_address": 1,
-///     "connect_timeout_ms": 10000
-/// }
-/// ```
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Iec104ParamsConfig {
-    /// Target address (e.g., "192.168.1.100:2404")
-    pub address: String,
-
-    /// Common address of ASDU (station address)
-    #[serde(default = "default_common_address")]
-    pub common_address: u16,
-
-    /// Connection timeout in milliseconds
-    #[serde(default = "default_connect_timeout_ms")]
-    pub connect_timeout_ms: u64,
-
-    /// T1 timeout in seconds
-    #[serde(default = "default_t1_timeout")]
-    pub t1_timeout_s: u64,
-
-    /// T2 timeout in seconds
-    #[serde(default = "default_t2_timeout")]
-    pub t2_timeout_s: u64,
-
-    /// T3 timeout in seconds
-    #[serde(default = "default_t3_timeout")]
-    pub t3_timeout_s: u64,
-}
-
-fn default_common_address() -> u16 {
-    1
-}
-
-fn default_connect_timeout_ms() -> u64 {
-    DEFAULT_CONNECT_TIMEOUT.as_millis() as u64
-}
-
-fn default_t1_timeout() -> u64 {
-    DEFAULT_T1_TIMEOUT.as_secs()
-}
-
-fn default_t2_timeout() -> u64 {
-    DEFAULT_T2_TIMEOUT.as_secs()
-}
-
-fn default_t3_timeout() -> u64 {
-    DEFAULT_T3_TIMEOUT.as_secs()
-}
-
-impl Iec104ParamsConfig {
-    pub(crate) fn validate(&self) -> Result<()> {
-        let address = self.address.trim();
-        let (host, port) = address
-            .rsplit_once(':')
-            .ok_or_else(|| GatewayError::Config("IEC 104 address must be host:port".to_owned()))?;
-        if host.trim().is_empty() || port.parse::<u16>().ok().is_none_or(|port| port == 0) {
-            return Err(GatewayError::Config(
-                "IEC 104 address must contain a nonblank host and nonzero u16 port".to_owned(),
-            ));
-        }
-        if self.common_address == 0 {
-            return Err(GatewayError::Config(
-                "IEC 104 common_address must be greater than zero".to_owned(),
-            ));
-        }
-        if !(1..=MAX_CHANNEL_TIMING_MS).contains(&self.connect_timeout_ms) {
-            return Err(GatewayError::Config(format!(
-                "IEC 104 connect_timeout_ms must be between 1 and {MAX_CHANNEL_TIMING_MS}"
-            )));
-        }
-        let max_timeout_seconds = MAX_CHANNEL_TIMING_MS / 1_000;
-        for (name, value) in [
-            ("t1_timeout_s", self.t1_timeout_s),
-            ("t2_timeout_s", self.t2_timeout_s),
-            ("t3_timeout_s", self.t3_timeout_s),
-        ] {
-            if !(1..=max_timeout_seconds).contains(&value) {
-                return Err(GatewayError::Config(format!(
-                    "IEC 104 {name} must be between 1 and {max_timeout_seconds}"
-                )));
-            }
-        }
-        if self.t2_timeout_s >= self.t1_timeout_s {
-            return Err(GatewayError::Config(
-                "IEC 104 t2_timeout_s must be less than t1_timeout_s".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Convert to Iec104ChannelConfig.
-    ///
-    /// Note: Points must be set separately via `with_points()`.
-    pub fn into_config(self) -> Iec104ChannelConfig {
-        Iec104ChannelConfig::new(self.address)
-            .with_common_address(self.common_address)
-            .with_connect_timeout(Duration::from_millis(self.connect_timeout_ms))
-            .with_t1_timeout(Duration::from_secs(self.t1_timeout_s))
-            .with_t2_timeout(Duration::from_secs(self.t2_timeout_s))
-            .with_t3_timeout(Duration::from_secs(self.t3_timeout_s))
-    }
-}
+pub use config::{Iec104Address, Iec104ChannelConfig, Iec104ParamsConfig};
+pub(crate) use config::{parse_point_mapping, parse_point_mapping_value};
 
 /// IEC 104 channel adapter.
 ///
@@ -628,19 +307,6 @@ impl Iec104Channel {
             .map(|&idx| &self.config.points[idx])
     }
 
-    /// Resolve point ID to IEC 104 address. Returns error tuple for failures vec.
-    fn resolve_iec104_addr(
-        &self,
-        id: u32,
-    ) -> std::result::Result<(&PointConfig<Iec104Address>, &Iec104Address), (u32, String)> {
-        let point = self
-            .find_point(id)
-            .ok_or_else(|| (id, "Point not found".to_string()))?;
-        Ok((point, &point.address))
-    }
-}
-
-impl Iec104Channel {
     fn name(&self) -> &'static str {
         "IEC 60870-5-104"
     }
@@ -797,78 +463,6 @@ impl HasMetadata for Iec104Channel {
     }
 }
 
-// ============================================================================
-// ChannelRuntime implementation (direct, no wrapper needed)
-// ============================================================================
-
-impl Iec104Channel {
-    async fn write_adjustment(&mut self, adjustments: &[AdjustmentCommand]) -> Result<WriteResult> {
-        let mut success_count = 0;
-        let mut failures = Vec::new();
-
-        for adj in adjustments {
-            let (point, iec_addr) = match self.resolve_iec104_addr(adj.id) {
-                Ok(v) => v,
-                Err(e) => {
-                    failures.push(e);
-                    continue;
-                },
-            };
-            let raw_value = match point.transform.reverse_apply(adj.value) {
-                Ok(v) => v as f32,
-                Err(e) => {
-                    failures.push((adj.id, e.to_string()));
-                    continue;
-                },
-            };
-            let ioa = iec_addr.ioa;
-            match self
-                .client
-                .setpoint_float(self.config.common_address, ioa, raw_value, false)
-                .await
-            {
-                Ok(()) => success_count += 1,
-                Err(e) => failures.push((adj.id, e.to_string())),
-            }
-        }
-
-        self.diagnostics.add_write(success_count as u64);
-        Ok(WriteResult {
-            success_count,
-            failures,
-        })
-    }
-    async fn write_control(&mut self, commands: &[ControlCommand]) -> Result<WriteResult> {
-        let mut success_count = 0;
-        let mut failures = Vec::new();
-
-        for cmd in commands {
-            let (_point, iec_addr) = match self.resolve_iec104_addr(cmd.id) {
-                Ok(v) => v,
-                Err(e) => {
-                    failures.push(e);
-                    continue;
-                },
-            };
-            let ioa = iec_addr.ioa;
-            match self
-                .client
-                .single_command(self.config.common_address, ioa, cmd.value, false)
-                .await
-            {
-                Ok(()) => success_count += 1,
-                Err(e) => failures.push((cmd.id, e.to_string())),
-            }
-        }
-
-        self.diagnostics.add_write(success_count as u64);
-        Ok(WriteResult {
-            success_count,
-            failures,
-        })
-    }
-}
-
 #[async_trait]
 impl ChannelRuntime for Iec104Channel {
     fn is_event_driven(&self) -> bool {
@@ -939,21 +533,46 @@ impl ChannelRuntime for Iec104Channel {
     }
 
     async fn write_control(&mut self, commands: &[(u32, f64)]) -> Result<usize> {
-        let cmds: Vec<_> = commands
-            .iter()
-            .map(|(id, value)| ControlCommand::latching(*id, *value != 0.0))
-            .collect();
-        let result = Self::write_control(self, &cmds).await?;
-        Ok(result.success_count)
+        let mut written = 0;
+        for &(id, value) in commands {
+            let Some(point) = self.find_point(id) else {
+                continue;
+            };
+            let ioa = point.address.ioa;
+            if self
+                .client
+                .single_command(self.config.common_address, ioa, value != 0.0, false)
+                .await
+                .is_ok()
+            {
+                written += 1;
+            }
+        }
+        self.diagnostics.add_write(written as u64);
+        Ok(written)
     }
 
-    async fn write_adjustment(&mut self, adjustments: &[(u32, f64)]) -> Result<usize> {
-        let adjs: Vec<_> = adjustments
-            .iter()
-            .map(|(id, value)| AdjustmentCommand::new(*id, *value))
-            .collect();
-        let result = Self::write_adjustment(self, &adjs).await?;
-        Ok(result.success_count)
+    async fn write_adjustment(&mut self, commands: &[(u32, f64)]) -> Result<usize> {
+        let mut written = 0;
+        for &(id, value) in commands {
+            let Some(point) = self.find_point(id) else {
+                continue;
+            };
+            let Ok(raw) = point.transform.reverse_apply(value) else {
+                continue;
+            };
+            let ioa = point.address.ioa;
+            if self
+                .client
+                .setpoint_float(self.config.common_address, ioa, raw as f32, false)
+                .await
+                .is_ok()
+            {
+                written += 1;
+            }
+        }
+        self.diagnostics.add_write(written as u64);
+        Ok(written)
     }
 
     fn take_event_receiver(&mut self) -> Option<DataEventReceiver> {
@@ -1014,190 +633,4 @@ impl ChannelRuntime for Iec104Channel {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)] // unwrap in tests
-mod tests {
-    use super::*;
-
-    #[test]
-    fn persisted_point_mapping_accepts_string_form() {
-        let address = parse_point_mapping(r#""1001:13""#).expect("valid string mapping");
-
-        assert_eq!((address.ioa, address.type_id), (1001, 13));
-    }
-
-    #[test]
-    fn persisted_point_mapping_accepts_object_forms_without_cloning_value() {
-        for (mapping, expected) in [
-            (serde_json::json!({"address": "1001:13"}), (1001, 13)),
-            (serde_json::json!({"ioa": 1001, "type_id": 13}), (1001, 13)),
-        ] {
-            let address =
-                parse_point_mapping_value(&mapping).expect("valid borrowed object mapping");
-            assert_eq!((address.ioa, address.type_id), expected);
-        }
-    }
-
-    #[test]
-    fn persisted_point_mapping_rejects_unknown_fields() {
-        for mapping in [
-            serde_json::json!({"address": "1001:13", "offset": 1}),
-            serde_json::json!({"ioa": 1001, "type_id": 13, "offset": 1}),
-        ] {
-            assert!(parse_point_mapping_value(&mapping).is_err());
-        }
-    }
-
-    #[test]
-    fn persisted_point_mapping_rejects_malformed_values() {
-        for mapping in [
-            "null",
-            r#"{"address":1}"#,
-            r#"{"ioa":4294967296}"#,
-            r#"{"ioa":1,"type_id":256}"#,
-        ] {
-            assert!(parse_point_mapping(mapping).is_err(), "{mapping}");
-        }
-    }
-
-    #[test]
-    fn test_iec104_channel_config() {
-        let config = Iec104ChannelConfig::new("127.0.0.1:2404")
-            .with_common_address(1)
-            .with_connect_timeout(Duration::from_secs(10));
-
-        assert_eq!(config.address, "127.0.0.1:2404");
-        assert_eq!(config.common_address, 1);
-        assert_eq!(config.connect_timeout, Duration::from_secs(10));
-    }
-
-    #[test]
-    fn test_iec104_channel_capabilities() {
-        let config = Iec104ChannelConfig::new("127.0.0.1:2404");
-        let channel = Iec104Channel::new(config);
-
-        assert_eq!(channel.name(), "IEC 60870-5-104");
-    }
-
-    #[tokio::test]
-    async fn event_receiver_is_taken_once_and_receives_updates() {
-        let mut channel = Iec104Channel::new(Iec104ChannelConfig::new("127.0.0.1:2404"));
-        let mut receiver = channel
-            .take_event_receiver()
-            .expect("event receiver available");
-        assert!(channel.take_event_receiver().is_none());
-
-        let sent = channel
-            .event_tx
-            .try_send(DataEvent::ConnectionChanged(ConnectionState::Connected));
-
-        assert!(sent.is_ok());
-        assert!(matches!(
-            receiver.recv().await,
-            Some(DataEvent::ConnectionChanged(ConnectionState::Connected))
-        ));
-    }
-
-    #[test]
-    fn test_convert_iec104_value() {
-        assert_eq!(
-            convert_iec104_value(&voltage_iec104::DataValue::Single(true))
-                .expect("single point is numeric"),
-            Value::Bool(true)
-        );
-        assert_eq!(
-            convert_iec104_value(&voltage_iec104::DataValue::Float(23.5))
-                .expect("floating point is numeric"),
-            Value::Float(23.5)
-        );
-        assert_eq!(
-            convert_iec104_value(&voltage_iec104::DataValue::Scaled(100))
-                .expect("scaled point is numeric"),
-            Value::Integer(100)
-        );
-    }
-
-    #[test]
-    fn mixed_acquisition_keeps_numeric_points_and_reports_indeterminate_values() {
-        use voltage_iec104::{DataPoint as Iec104DataPoint, DoublePointValue};
-
-        let channel = Iec104Channel::new(Iec104ChannelConfig::new("127.0.0.1:2404"));
-        let result = channel.convert_data_points(vec![
-            Iec104DataPoint::new(10, voltage_iec104::DataValue::Float(23.5)),
-            Iec104DataPoint::new(
-                11,
-                voltage_iec104::DataValue::Double(DoublePointValue::Indeterminate),
-            ),
-            Iec104DataPoint::new(12, voltage_iec104::DataValue::Single(true)),
-            Iec104DataPoint::new(13, voltage_iec104::DataValue::Float(f32::NAN)),
-        ]);
-
-        assert_eq!(result.data.len(), 2);
-        assert_eq!(
-            result.data.iter().map(|point| point.id).collect::<Vec<_>>(),
-            vec![10, 12]
-        );
-        assert_eq!(
-            result
-                .failures
-                .iter()
-                .map(|failure| failure.point_id)
-                .collect::<Vec<_>>(),
-            vec![11, 13]
-        );
-    }
-
-    #[tokio::test]
-    async fn mixed_event_update_emits_numeric_points_and_records_rejected_point() {
-        use voltage_iec104::{DataPoint as Iec104DataPoint, DoublePointValue};
-
-        let mut channel = Iec104Channel::new(Iec104ChannelConfig::new("127.0.0.1:2404"));
-        let mut receiver = channel
-            .take_event_receiver()
-            .expect("event receiver available");
-
-        channel
-            .handle_iec104_event(Iec104Event::DataUpdate(vec![
-                Iec104DataPoint::new(10, voltage_iec104::DataValue::Scaled(100)),
-                Iec104DataPoint::new(
-                    11,
-                    voltage_iec104::DataValue::Double(DoublePointValue::IndeterminateOrFaulty),
-                ),
-            ]))
-            .await;
-
-        let DataEvent::DataUpdate(batch) = receiver.recv().await.expect("numeric update emitted")
-        else {
-            panic!("expected data update");
-        };
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch.iter().next().map(|point| point.id), Some(10));
-        assert_eq!(channel.diagnostics.error_count(), 1);
-        assert!(
-            channel
-                .diagnostics
-                .last_error()
-                .is_some_and(|error| error.contains("point 11 rejected"))
-        );
-    }
-
-    #[test]
-    fn test_cp56time2a_conversion() {
-        let time = Cp56Time2a {
-            milliseconds: 30500, // 30 seconds, 500 ms
-            minutes: 15,
-            hours: 10,
-            day: 25,
-            day_of_week: 3,
-            month: 12,
-            year: 24, // 2024
-            invalid: false,
-            summer_time: false,
-        };
-
-        let dt = cp56time2a_to_datetime(&time).unwrap();
-        assert_eq!(
-            dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-            "2024-12-25 10:15:30"
-        );
-    }
-}
+mod tests;

@@ -21,8 +21,6 @@ mod backend_null;
 #[cfg(feature = "postgres-storage")]
 mod backend_pg;
 mod backend_sqlite;
-#[cfg(feature = "postgres-storage")]
-mod backend_tsdb;
 mod collector;
 mod config;
 mod db_config;

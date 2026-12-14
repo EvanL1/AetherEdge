@@ -1,19 +1,15 @@
-//! Alarm management module
-//!
-//! Provides access to alarm: active alerts, alarm rules (list/get/create/
-//! update/delete/enable/disable), historical alert events, statistics, and
-//! monitor status.
+//! Active alerts, alarm rules, historical events and monitoring.
 
 use anyhow::Result;
 use clap::Subcommand;
-use reqwest::Client;
+use reqwest::RequestBuilder;
 use serde_json::Value;
 
-use crate::output::{parse_error_body, print_action};
+use crate::output::{print_action, print_value, send_checked_json, send_json};
+use crate::transport_security::confirmed_request;
 
 #[derive(Subcommand)]
 pub enum AlarmCommands {
-    /// List active alerts
     #[command(about = "List currently active alerts")]
     List {
         /// Filter by channel ID
@@ -33,14 +29,12 @@ pub enum AlarmCommands {
         size: i64,
     },
 
-    /// Get a single active alert by ID
     #[command(about = "Get details of a specific active alert")]
     Get {
         /// Alert ID
         id: i64,
     },
 
-    /// Manually resolve an active alert
     #[command(about = "Manually resolve an active alert")]
     Resolve {
         /// Active alert ID
@@ -50,7 +44,6 @@ pub enum AlarmCommands {
         confirmed: bool,
     },
 
-    /// List alarm rules
     #[command(about = "List alarm rules")]
     Rules {
         /// Filter by channel ID
@@ -73,14 +66,12 @@ pub enum AlarmCommands {
         size: i64,
     },
 
-    /// Get a single alarm rule by ID
     #[command(about = "Get details of a specific alarm rule")]
     RuleGet {
         /// Rule ID
         id: i64,
     },
 
-    /// List historical alert events (trigger + recovery)
     #[command(about = "List historical alert events")]
     Events {
         /// Filter by rule ID
@@ -103,15 +94,12 @@ pub enum AlarmCommands {
         size: i64,
     },
 
-    /// Show alert statistics
     #[command(about = "Show alert count and rule statistics")]
     Stats,
 
-    /// Show alarm monitor status
     #[command(about = "Show alarm monitor loop status")]
     Monitor,
 
-    /// Create an alarm rule from a JSON file
     #[command(about = "Create an alarm rule from a JSON file")]
     RuleCreate {
         /// Path to a JSON file matching alarm's CreateRuleRequest
@@ -122,7 +110,6 @@ pub enum AlarmCommands {
         confirmed: bool,
     },
 
-    /// Update an alarm rule from a JSON file (partial update)
     #[command(about = "Update an alarm rule from a JSON file (only present fields change)")]
     RuleUpdate {
         /// Rule ID
@@ -135,7 +122,6 @@ pub enum AlarmCommands {
         confirmed: bool,
     },
 
-    /// Delete an alarm rule
     #[command(about = "Delete an alarm rule")]
     RuleDelete {
         /// Rule ID
@@ -145,7 +131,6 @@ pub enum AlarmCommands {
         confirmed: bool,
     },
 
-    /// Enable an alarm rule
     #[command(about = "Enable an alarm rule")]
     RuleEnable {
         /// Rule ID
@@ -155,7 +140,6 @@ pub enum AlarmCommands {
         confirmed: bool,
     },
 
-    /// Disable an alarm rule
     #[command(about = "Disable an alarm rule")]
     RuleDisable {
         /// Rule ID
@@ -166,11 +150,19 @@ pub enum AlarmCommands {
     },
 }
 
+fn read_rule(file: &str) -> Result<Value> {
+    let raw = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("Failed to read rule file {file}: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("Invalid JSON in rule file {file}: {e}"))
+}
+
 pub async fn handle_command(cmd: AlarmCommands, base_url: &str, json: bool) -> Result<()> {
+    use AlarmCommands::*;
+
     let client = AlarmClient::new(base_url)?;
 
     match cmd {
-        AlarmCommands::List {
+        List {
             channel,
             level,
             keyword,
@@ -180,24 +172,15 @@ pub async fn handle_command(cmd: AlarmCommands, base_url: &str, json: bool) -> R
             let data = client
                 .list_alerts(channel, level, keyword.as_deref(), page, size)
                 .await?;
-            if json {
-                crate::output::print_success(&data);
-            } else {
-                print_alerts_table(&data);
-            }
+            print_table(&data, json, "No active alerts.", print_alerts);
         },
+        Get { id } => print_value(&client.get_alert(id).await?, json),
 
-        AlarmCommands::Get { id } => {
-            let data = client.get_alert(id).await?;
-            crate::output::print_value(&data, json);
-        },
-
-        AlarmCommands::Resolve { id, confirmed } => {
+        Resolve { id, confirmed } => {
             let data = client.resolve_alert(id, confirmed).await?;
             print_action(&data, "Alert resolved", json);
         },
-
-        AlarmCommands::Rules {
+        Rules {
             channel,
             enabled,
             level,
@@ -205,30 +188,15 @@ pub async fn handle_command(cmd: AlarmCommands, base_url: &str, json: bool) -> R
             page,
             size,
         } => {
-            let enabled_filter = if enabled { Some(true) } else { None };
+            let enabled = enabled.then_some(true);
             let data = client
-                .list_rules(
-                    channel,
-                    enabled_filter,
-                    level,
-                    keyword.as_deref(),
-                    page,
-                    size,
-                )
+                .list_rules(channel, enabled, level, keyword.as_deref(), page, size)
                 .await?;
-            if json {
-                crate::output::print_success(&data);
-            } else {
-                print_rules_table(&data);
-            }
+            print_table(&data, json, "No alarm rules found.", print_rules);
         },
+        RuleGet { id } => print_value(&client.get_rule(id).await?, json),
 
-        AlarmCommands::RuleGet { id } => {
-            let data = client.get_rule(id).await?;
-            crate::output::print_value(&data, json);
-        },
-
-        AlarmCommands::Events {
+        Events {
             rule,
             event_type,
             level,
@@ -236,77 +204,44 @@ pub async fn handle_command(cmd: AlarmCommands, base_url: &str, json: bool) -> R
             page,
             size,
         } => {
+            let event_type = event_type.as_deref();
             let data = client
-                .list_events(
-                    rule,
-                    event_type.as_deref(),
-                    level,
-                    keyword.as_deref(),
-                    page,
-                    size,
-                )
+                .list_events(rule, event_type, level, keyword.as_deref(), page, size)
                 .await?;
-            if json {
-                crate::output::print_success(&data);
-            } else {
-                print_events_table(&data);
-            }
+            print_table(&data, json, "No alert events found.", print_events);
         },
+        Stats => print_value(&client.get_statistics().await?, json),
 
-        AlarmCommands::Stats => {
-            let data = client.get_statistics().await?;
-            crate::output::print_value(&data, json);
+        Monitor => print_value(&client.get_monitor_status().await?, json),
+
+        RuleCreate { file, confirmed } => {
+            print_value(
+                &client.create_rule(&read_rule(&file)?, confirmed).await?,
+                json,
+            );
         },
-
-        AlarmCommands::Monitor => {
-            let data = client.get_monitor_status().await?;
-            crate::output::print_value(&data, json);
-        },
-
-        AlarmCommands::RuleCreate { file, confirmed } => {
-            let raw = std::fs::read_to_string(&file)
-                .map_err(|e| anyhow::anyhow!("Failed to read rule file {file}: {e}"))?;
-            let body: Value = serde_json::from_str(&raw)
-                .map_err(|e| anyhow::anyhow!("Invalid JSON in rule file {file}: {e}"))?;
-            let data = client.create_rule(&body, confirmed).await?;
-            crate::output::print_value(&data, json);
-        },
-
-        // Unlike uplink (whose cert-delete returns genuinely different messages
-        // for the same 200), alarm's action endpoints return one static
-        // success message per endpoint via `ApiResponse::ok` ("Rule updated",
-        // "Rule deleted", …) — mandatory (never omitted) but invariant. So
-        // `action_message` reliably echoes that static string and the fallback
-        // is only ever a defensive backstop. The fallbacks below deliberately
-        // omit the id: the server's message carries none, so an id-bearing
-        // fallback ("Rule 7 updated") promises a line the user never actually
-        // sees — and the operator already typed the id on the command line.
-        AlarmCommands::RuleUpdate {
+        RuleUpdate {
             id,
             file,
             confirmed,
         } => {
-            let raw = std::fs::read_to_string(&file)
-                .map_err(|e| anyhow::anyhow!("Failed to read rule file {file}: {e}"))?;
-            let body: Value = serde_json::from_str(&raw)
-                .map_err(|e| anyhow::anyhow!("Invalid JSON in rule file {file}: {e}"))?;
+            let body = read_rule(&file)?;
             let data = client.update_rule(id, &body, confirmed).await?;
             print_action(&data, "Rule updated", json);
         },
-
-        AlarmCommands::RuleDelete { id, confirmed } => {
+        RuleDelete { id, confirmed } => {
             let data = client.delete_rule(id, confirmed).await?;
             print_action(&data, "Rule deleted", json);
         },
-
-        AlarmCommands::RuleEnable { id, confirmed } => {
-            let data = client.set_rule_enabled(id, true, confirmed).await?;
-            print_action(&data, "Rule enabled", json);
-        },
-
-        AlarmCommands::RuleDisable { id, confirmed } => {
-            let data = client.set_rule_enabled(id, false, confirmed).await?;
-            print_action(&data, "Rule disabled", json);
+        RuleEnable { id, confirmed } | RuleDisable { id, confirmed } => {
+            let enabled = matches!(cmd, RuleEnable { .. });
+            let data = client.set_rule_enabled(id, enabled, confirmed).await?;
+            let message = if enabled {
+                "Rule enabled"
+            } else {
+                "Rule disabled"
+            };
+            print_action(&data, message, json);
         },
     }
 
@@ -315,247 +250,164 @@ pub async fn handle_command(cmd: AlarmCommands, base_url: &str, json: bool) -> R
 
 // ── Human-readable table printers ────────────────────────────────────────────
 
-fn print_alerts_table(data: &Value) {
-    let list = data
-        .get("data")
-        .and_then(|d| d.get("list"))
-        .and_then(|l| l.as_array());
+fn print_table(data: &Value, json: bool, empty: &str, print_rows: fn(&[Value])) {
+    if json {
+        crate::output::print_success(data);
+        return;
+    }
+    let page = &data["data"];
+    let Some(items) = page["list"].as_array().filter(|items| !items.is_empty()) else {
+        println!("{empty}");
+        return;
+    };
+    print_rows(items);
+    println!("\nTotal: {}", page["total"].as_i64().unwrap_or_default());
+}
 
-    let total = data
-        .get("data")
-        .and_then(|d| d.get("total"))
-        .and_then(|t| t.as_i64())
-        .unwrap_or(0);
+fn triggered_at(item: &Value, format: &str) -> String {
+    let Some(ts) = item["triggered_at"].as_i64() else {
+        return "-".into();
+    };
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.format(format).to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
 
-    match list {
-        None => {
-            println!("No active alerts.");
-        },
-        Some(items) if items.is_empty() => {
-            println!("No active alerts.");
-        },
-        Some(items) => {
-            println!(
-                "{:<6} {:<20} {:<8} {:<10} {:<8} {:<8} Triggered",
-                "ID", "Rule", "Level", "Channel", "Type", "Point"
-            );
-            println!("{}", "-".repeat(80));
-            for item in items {
-                let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let rule = item
-                    .get("rule_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-");
-                let level = item
-                    .get("warning_level")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let level_label = match level {
-                    1 => "low",
-                    2 => "medium",
-                    3 => "high",
-                    _ => "?",
-                };
-                let channel = item.get("channel_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let dtype = item
-                    .get("data_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-");
-                let point = item.get("point_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let triggered = item
-                    .get("triggered_at")
-                    .and_then(|v| v.as_i64())
-                    .map(|ts| {
-                        chrono::DateTime::from_timestamp(ts, 0)
-                            .map(|dt| dt.format("%m-%d %H:%M:%S").to_string())
-                            .unwrap_or_else(|| ts.to_string())
-                    })
-                    .unwrap_or_else(|| "-".to_string());
-
-                println!(
-                    "{:<6} {:<20} {:<8} {:<10} {:<8} {:<8} {}",
-                    id,
-                    truncate(rule, 19),
-                    level_label,
-                    channel,
-                    dtype,
-                    point,
-                    triggered
-                );
-            }
-            println!("\nTotal: {}", total);
-        },
+fn print_alerts(items: &[Value]) {
+    println!(
+        "{:<6} {:<20} {:<8} {:<10} {:<8} {:<8} Triggered",
+        "ID", "Rule", "Level", "Channel", "Type", "Point"
+    );
+    println!("{}", "-".repeat(80));
+    for item in items {
+        let level = match item["warning_level"].as_i64() {
+            Some(1) => "low",
+            Some(2) => "medium",
+            Some(3) => "high",
+            _ => "?",
+        };
+        println!(
+            "{:<6} {:<20} {:<8} {:<10} {:<8} {:<8} {}",
+            item["id"].as_i64().unwrap_or_default(),
+            truncate(item["rule_name"].as_str().unwrap_or("-"), 19),
+            level,
+            item["channel_id"].as_i64().unwrap_or_default(),
+            item["data_type"].as_str().unwrap_or("-"),
+            item["point_id"].as_i64().unwrap_or_default(),
+            triggered_at(item, "%m-%d %H:%M:%S")
+        );
     }
 }
 
-fn print_rules_table(data: &Value) {
-    let list = data
-        .get("data")
-        .and_then(|d| d.get("list"))
-        .and_then(|l| l.as_array());
-
-    let total = data
-        .get("data")
-        .and_then(|d| d.get("total"))
-        .and_then(|t| t.as_i64())
-        .unwrap_or(0);
-
-    match list {
-        None => {
-            println!("No alarm rules found.");
-        },
-        Some(items) if items.is_empty() => {
-            println!("No alarm rules found.");
-        },
-        Some(items) => {
-            println!(
-                "{:<6} {:<22} {:<8} {:<10} {:<8} {:<5} {:<5} Enabled",
-                "ID", "Name", "Level", "Channel", "Type", "Op", "Thresh"
-            );
-            println!("{}", "-".repeat(80));
-            for item in items {
-                let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let name = item
-                    .get("rule_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-");
-                let level = item
-                    .get("warning_level")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let channel = item.get("channel_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let dtype = item
-                    .get("data_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-");
-                let op = item.get("operator").and_then(|v| v.as_str()).unwrap_or("-");
-                let value = item
-                    .get("value")
-                    .and_then(|v| v.as_f64())
-                    .map(|f| format!("{:.2}", f))
-                    .unwrap_or_else(|| "-".to_string());
-                let enabled = item
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .map(|b| if b { "yes" } else { "no" })
-                    .unwrap_or("-");
-
-                println!(
-                    "{:<6} {:<22} {:<8} {:<10} {:<8} {:<5} {:<5} {}",
-                    id,
-                    truncate(name, 21),
-                    level,
-                    channel,
-                    dtype,
-                    op,
-                    value,
-                    enabled
-                );
-            }
-            println!("\nTotal: {}", total);
-        },
+fn print_rules(items: &[Value]) {
+    println!(
+        "{:<6} {:<22} {:<8} {:<10} {:<8} {:<5} {:<5} Enabled",
+        "ID", "Name", "Level", "Channel", "Type", "Op", "Thresh"
+    );
+    println!("{}", "-".repeat(80));
+    for item in items {
+        let value = item["value"]
+            .as_f64()
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "-".into());
+        let enabled = match item["enabled"].as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "-",
+        };
+        println!(
+            "{:<6} {:<22} {:<8} {:<10} {:<8} {:<5} {:<5} {}",
+            item["id"].as_i64().unwrap_or_default(),
+            truncate(item["rule_name"].as_str().unwrap_or("-"), 21),
+            item["warning_level"].as_i64().unwrap_or_default(),
+            item["channel_id"].as_i64().unwrap_or_default(),
+            item["data_type"].as_str().unwrap_or("-"),
+            item["operator"].as_str().unwrap_or("-"),
+            value,
+            enabled
+        );
     }
 }
 
-fn print_events_table(data: &Value) {
-    let list = data
-        .get("data")
-        .and_then(|d| d.get("list"))
-        .and_then(|l| l.as_array());
-
-    let total = data
-        .get("data")
-        .and_then(|d| d.get("total"))
-        .and_then(|t| t.as_i64())
-        .unwrap_or(0);
-
-    match list {
-        None => {
-            println!("No alert events found.");
-        },
-        Some(items) if items.is_empty() => {
-            println!("No alert events found.");
-        },
-        Some(items) => {
-            println!(
-                "{:<6} {:<20} {:<10} {:<8} {:<10} {:<12}",
-                "ID", "Rule", "EventType", "Level", "Duration", "TriggeredAt"
-            );
-            println!("{}", "-".repeat(80));
-            for item in items {
-                let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let rule = item
-                    .get("rule_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-");
-                let etype = item
-                    .get("event_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-");
-                let level = item
-                    .get("warning_level")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let duration = item
-                    .get("duration")
-                    .and_then(|v| v.as_i64())
-                    .map(|s| format!("{}s", s))
-                    .unwrap_or_else(|| "-".to_string());
-                let triggered = item
-                    .get("triggered_at")
-                    .and_then(|v| v.as_i64())
-                    .map(|ts| {
-                        chrono::DateTime::from_timestamp(ts, 0)
-                            .map(|dt| dt.format("%m-%d %H:%M").to_string())
-                            .unwrap_or_else(|| ts.to_string())
-                    })
-                    .unwrap_or_else(|| "-".to_string());
-
-                println!(
-                    "{:<6} {:<20} {:<10} {:<8} {:<10} {}",
-                    id,
-                    truncate(rule, 19),
-                    etype,
-                    level,
-                    duration,
-                    triggered
-                );
-            }
-            println!("\nTotal: {}", total);
-        },
+fn print_events(items: &[Value]) {
+    println!(
+        "{:<6} {:<20} {:<10} {:<8} {:<10} {:<12}",
+        "ID", "Rule", "EventType", "Level", "Duration", "TriggeredAt"
+    );
+    println!("{}", "-".repeat(80));
+    for item in items {
+        let duration = item["duration"]
+            .as_i64()
+            .map(|s| format!("{s}s"))
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "{:<6} {:<20} {:<10} {:<8} {:<10} {}",
+            item["id"].as_i64().unwrap_or_default(),
+            truncate(item["rule_name"].as_str().unwrap_or("-"), 19),
+            item["event_type"].as_str().unwrap_or("-"),
+            item["warning_level"].as_i64().unwrap_or_default(),
+            duration,
+            triggered_at(item, "%m-%d %H:%M")
+        );
     }
 }
 
 fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max { s } else { &s[..max] }
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 // ── HTTP client ───────────────────────────────────────────────────────────────
 
-pub(crate) struct AlarmClient {
-    client: Client,
-    base_url: String,
-    access_token: Option<String>,
-}
+crate::transport_security::service_client!(AlarmClient);
 
 impl AlarmClient {
-    pub(crate) fn new(base_url: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.to_string(),
-            access_token: std::env::var("AETHER_ACCESS_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty() && value.trim() == value),
-        })
+    fn page(&self, path: &str, page: i64, size: i64) -> RequestBuilder {
+        self.client
+            .get(format!("{}/{path}", self.base_url))
+            .query(&[("page", page), ("page_size", size)])
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_access_token(base_url: &str, access_token: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.to_string(),
-            access_token: Some(access_token.to_string()),
-        })
+    async fn list(
+        &self,
+        request: RequestBuilder,
+        level: Option<i64>,
+        keyword: Option<&str>,
+        label: &str,
+    ) -> Result<Value> {
+        let request = request
+            .query(&[("warning_level", level)])
+            .query(&[("keyword", keyword)]);
+        let response = self.apply_auth(request)?.send().await?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "Failed to list {label}: {} — ensure alarm is running",
+                response.status()
+            );
+        }
+        Ok(response.json().await?)
+    }
+
+    async fn get_by_id(&self, path: &str, id: i64, label: &str) -> Result<Value> {
+        let request = self.client.get(format!("{}/{path}/{id}", self.base_url));
+        let response = self.apply_auth(request)?.send().await?;
+        if !response.status().is_success() {
+            anyhow::bail!("{label} {id} not found (HTTP {})", response.status());
+        }
+        Ok(response.json().await?)
+    }
+
+    async fn send_mutation(
+        &self,
+        request: RequestBuilder,
+        confirmed: bool,
+        context: &str,
+    ) -> Result<Value> {
+        let token = self.alarm_management_token(confirmed)?;
+        send_json(confirmed_request(request.bearer_auth(token)), context).await
     }
 
     pub(crate) async fn list_alerts(
@@ -566,65 +418,22 @@ impl AlarmClient {
         page: i64,
         size: i64,
     ) -> Result<Value> {
-        let mut params = vec![
-            ("page".to_string(), page.to_string()),
-            ("page_size".to_string(), size.to_string()),
-        ];
-        if let Some(ch) = channel {
-            params.push(("channel_id".to_string(), ch.to_string()));
-        }
-        if let Some(lv) = level {
-            params.push(("warning_level".to_string(), lv.to_string()));
-        }
-        if let Some(kw) = keyword {
-            params.push(("keyword".to_string(), kw.to_string()));
-        }
-
         let request = self
-            .client
-            .get(format!("{}/alerts", self.base_url))
-            .query(&params);
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to list alerts: {} — ensure alarm is running",
-                resp.status()
-            ))
-        }
+            .page("alerts", page, size)
+            .query(&[("channel_id", channel)]);
+        self.list(request, level, keyword, "alerts").await
     }
 
     pub(crate) async fn get_alert(&self, id: i64) -> Result<Value> {
-        let request = self.client.get(format!("{}/alerts/{}", self.base_url, id));
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Alert {} not found (HTTP {})",
-                id,
-                resp.status()
-            ))
-        }
+        self.get_by_id("alerts", id, "Alert").await
     }
 
     pub(crate) async fn resolve_alert(&self, id: i64, confirmed: bool) -> Result<Value> {
-        self.alarm_management_token(confirmed)?;
         let request = self
             .client
-            .patch(format!("{}/alerts/{}/resolve", self.base_url, id))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true");
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to resolve active alert", resp).await)
-        }
+            .patch(format!("{}/alerts/{id}/resolve", self.base_url));
+        self.send_mutation(request, confirmed, "Failed to resolve active alert")
+            .await
     }
 
     pub(crate) async fn list_rules(
@@ -636,52 +445,15 @@ impl AlarmClient {
         page: i64,
         size: i64,
     ) -> Result<Value> {
-        let mut params = vec![
-            ("page".to_string(), page.to_string()),
-            ("page_size".to_string(), size.to_string()),
-        ];
-        if let Some(ch) = channel {
-            params.push(("channel_id".to_string(), ch.to_string()));
-        }
-        if let Some(en) = enabled {
-            params.push(("enabled".to_string(), en.to_string()));
-        }
-        if let Some(lv) = level {
-            params.push(("warning_level".to_string(), lv.to_string()));
-        }
-        if let Some(kw) = keyword {
-            params.push(("keyword".to_string(), kw.to_string()));
-        }
-
         let request = self
-            .client
-            .get(format!("{}/rules", self.base_url))
-            .query(&params);
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to list alarm rules: {} — ensure alarm is running",
-                resp.status()
-            ))
-        }
+            .page("rules", page, size)
+            .query(&[("channel_id", channel)])
+            .query(&[("enabled", enabled)]);
+        self.list(request, level, keyword, "alarm rules").await
     }
 
     pub(crate) async fn get_rule(&self, id: i64) -> Result<Value> {
-        let request = self.client.get(format!("{}/rules/{}", self.base_url, id));
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Rule {} not found (HTTP {})",
-                id,
-                resp.status()
-            ))
-        }
+        self.get_by_id("rules", id, "Rule").await
     }
 
     pub(crate) async fn list_events(
@@ -693,84 +465,32 @@ impl AlarmClient {
         page: i64,
         size: i64,
     ) -> Result<Value> {
-        let mut params = vec![
-            ("page".to_string(), page.to_string()),
-            ("page_size".to_string(), size.to_string()),
-        ];
-        if let Some(r) = rule {
-            params.push(("rule_id".to_string(), r.to_string()));
-        }
-        if let Some(et) = event_type {
-            params.push(("event_type".to_string(), et.to_string()));
-        }
-        if let Some(lv) = level {
-            params.push(("warning_level".to_string(), lv.to_string()));
-        }
-        if let Some(kw) = keyword {
-            params.push(("keyword".to_string(), kw.to_string()));
-        }
-
         let request = self
-            .client
-            .get(format!("{}/alert-events", self.base_url))
-            .query(&params);
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to list alert events: {} — ensure alarm is running",
-                resp.status()
-            ))
-        }
+            .page("alert-events", page, size)
+            .query(&[("rule_id", rule)])
+            .query(&[("event_type", event_type)]);
+        self.list(request, level, keyword, "alert events").await
     }
 
     pub(crate) async fn get_statistics(&self) -> Result<Value> {
         let request = self
             .client
             .get(format!("{}/alert-statistics", self.base_url));
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to get alarm statistics: {}",
-                resp.status()
-            ))
-        }
+        send_checked_json(self.apply_auth(request)?, "Failed to get alarm statistics").await
     }
 
     async fn get_monitor_status(&self) -> Result<Value> {
         let request = self.client.get(format!("{}/monitor/status", self.base_url));
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to get monitor status: {}",
-                resp.status()
-            ))
-        }
+        send_checked_json(self.apply_auth(request)?, "Failed to get monitor status").await
     }
 
     pub(crate) async fn create_rule(&self, body: &Value, confirmed: bool) -> Result<Value> {
-        self.alarm_management_token(confirmed)?;
         let request = self
             .client
             .post(format!("{}/rules", self.base_url))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
             .json(body);
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to create alarm rule", resp).await)
-        }
+        self.send_mutation(request, confirmed, "Failed to create alarm rule")
+            .await
     }
 
     pub(crate) async fn update_rule(
@@ -779,36 +499,18 @@ impl AlarmClient {
         body: &Value,
         confirmed: bool,
     ) -> Result<Value> {
-        self.alarm_management_token(confirmed)?;
         let request = self
             .client
-            .put(format!("{}/rules/{}", self.base_url, id))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
+            .put(format!("{}/rules/{id}", self.base_url))
             .json(body);
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to update alarm rule", resp).await)
-        }
+        self.send_mutation(request, confirmed, "Failed to update alarm rule")
+            .await
     }
 
     pub(crate) async fn delete_rule(&self, id: i64, confirmed: bool) -> Result<Value> {
-        self.alarm_management_token(confirmed)?;
-        let request = self
-            .client
-            .delete(format!("{}/rules/{}", self.base_url, id))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true");
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to delete alarm rule", resp).await)
-        }
+        let request = self.client.delete(format!("{}/rules/{id}", self.base_url));
+        self.send_mutation(request, confirmed, "Failed to delete alarm rule")
+            .await
     }
 
     /// alarm uses PATCH here; automation uses POST for the same semantics on its
@@ -819,39 +521,21 @@ impl AlarmClient {
         enabled: bool,
         confirmed: bool,
     ) -> Result<Value> {
-        self.alarm_management_token(confirmed)?;
         let action = if enabled { "enable" } else { "disable" };
         let request = self
             .client
-            .patch(format!("{}/rules/{}/{}", self.base_url, id, action))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true");
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body(&format!("Failed to {action} alarm rule"), resp).await)
-        }
-    }
-
-    /// Attaches the session Bearer token when one is present. Reads without a
-    /// token go out unauthenticated and let the gateway respond 401.
-    fn apply_auth(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
-        match &self.access_token {
-            Some(token) => {
-                crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-                Ok(request.bearer_auth(token))
-            },
-            None => Ok(request),
-        }
+            .patch(format!("{}/rules/{id}/{action}", self.base_url));
+        self.send_mutation(
+            request,
+            confirmed,
+            &format!("Failed to {action} alarm rule"),
+        )
+        .await
     }
 
     fn alarm_management_token(&self, confirmed: bool) -> Result<&str> {
         if !confirmed {
-            return Err(anyhow::anyhow!(
-                "alarm policy commands require explicit --confirmed"
-            ));
+            anyhow::bail!("alarm policy commands require explicit --confirmed");
         }
         crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
         self.access_token.as_deref().ok_or_else(|| {
@@ -865,323 +549,219 @@ impl AlarmClient {
 #[cfg(test)]
 mod tests {
     use super::AlarmClient;
-    use reqwest::Client;
+    use serde_json::json;
     use wiremock::matchers::{body_json, header, header_exists, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, MockBuilder, MockServer, ResponseTemplate};
 
     #[test]
-    fn bearer_writes_reject_remote_plaintext_before_token_access() {
-        let client = AlarmClient {
-            client: Client::new(),
-            base_url: "http://192.0.2.10:6007".to_string(),
-            access_token: None,
-        };
+    fn table_names_stop_at_a_utf8_boundary() {
+        let name = "站点温度高报警测试";
+        assert_eq!(super::truncate(name, 19), "站点温度高报");
+        assert_eq!(super::truncate(name, 21), "站点温度高报警");
+        assert_eq!(super::truncate("温度", 19), "温度");
+    }
+
+    #[test]
+    fn bearer_writes_reject_remote_plaintext_before_token_access() -> anyhow::Result<()> {
+        let client = AlarmClient::from_token("http://192.0.2.10:6007", None)?;
 
         let error = client
             .alarm_management_token(true)
             .expect_err("remote plaintext must fail closed");
         assert!(error.to_string().contains("refusing to send"), "{error:#}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn alarm_rule_mutation_fails_before_http_without_confirmation_or_access_token() {
+    async fn alarm_rule_mutation_fails_before_http_without_confirmation_or_access_token()
+    -> anyhow::Result<()> {
         let server = MockServer::start().await;
-        let confirmed_client =
-            AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        let error = confirmed_client
-            .create_rule(&serde_json::json!({}), false)
+        let mut client = AlarmClient::with_access_token(&server.uri(), "signed-access-token")?;
+        let error = client
+            .create_rule(&json!({}), false)
             .await
             .unwrap_err()
             .to_string();
         assert!(error.contains("--confirmed"), "{error}");
 
-        let unauthenticated_client = AlarmClient {
-            client: Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
-        let error = unauthenticated_client
-            .delete_rule(7, true)
-            .await
-            .unwrap_err()
-            .to_string();
+        client.access_token = None;
+        let error = client.delete_rule(7, true).await.unwrap_err().to_string();
         assert!(error.contains("AETHER_ACCESS_TOKEN"), "{error}");
+        assert_eq!(server.received_requests().await.map(|r| r.len()), Some(0));
+        Ok(())
     }
 
-    #[tokio::test]
-    async fn resolve_alert_uses_governed_patch_contract() {
-        let server = MockServer::start().await;
-        Mock::given(method("PATCH"))
-            .and(path("/alerts/12/resolve"))
+    fn write(verb: &'static str, route: &str) -> MockBuilder {
+        Mock::given(method(verb))
+            .and(path(route))
             .and(header("authorization", "Bearer signed-access-token"))
             .and(header_exists("x-request-id"))
             .and(header("x-aether-confirmed", "true"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "success": true,
-                "message": "Alert resolved",
-                "data": {
-                    "alert_id": 12,
-                    "rule_id": 7,
-                    "request_id": "request-1",
-                    "audit": { "status": "recorded", "retryable": false }
-                }
-            })))
+    }
+
+    async fn mock(
+        request: MockBuilder,
+        response: ResponseTemplate,
+    ) -> anyhow::Result<(MockServer, AlarmClient)> {
+        let server = MockServer::start().await;
+        request
+            .respond_with(response)
             .expect(1)
             .mount(&server)
             .await;
+        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token")?;
+        Ok((server, client))
+    }
 
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        let response = client.resolve_alert(12, true).await.unwrap();
-        assert_eq!(response["data"]["alert_id"], 12);
+    fn ok(body: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    fn rejected(status: u16, message: &str) -> ResponseTemplate {
+        ResponseTemplate::new(status)
+            .set_body_json(json!({"success":false,"message":message,"data":null}))
     }
 
     #[tokio::test]
-    async fn create_rule_posts_full_body() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/rules"))
-            .and(header("authorization", "Bearer signed-access-token"))
-            .and(header_exists("x-request-id"))
-            .and(header("x-aether-confirmed", "true"))
-            .and(body_json(serde_json::json!({
-                "service_type": "io",
-                "channel_id": 1001,
-                "data_type": "T",
-                "point_id": 5,
-                "rule_name": "over-temp",
-                "warning_level": 3,
-                "operator": ">",
-                "value": 85.0,
-                "enabled": true,
-                "description": "cell temperature"
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 7 })))
-            .expect(1)
-            .mount(&server)
-            .await;
+    async fn resolve_alert_uses_governed_patch_contract() -> anyhow::Result<()> {
+        let response = ok(json!({
+            "success": true, "message": "Alert resolved",
+            "data": {
+                "alert_id": 12, "rule_id": 7, "request_id": "request-1",
+                "audit": { "status": "recorded", "retryable": false }
+            }
+        }));
+        let (_server, client) = mock(write("PATCH", "/alerts/12/resolve"), response).await?;
+        assert_eq!(
+            client.resolve_alert(12, true).await?["data"]["alert_id"],
+            12
+        );
+        Ok(())
+    }
 
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        let body = serde_json::json!({
-            "service_type": "io",
-            "channel_id": 1001,
-            "data_type": "T",
-            "point_id": 5,
-            "rule_name": "over-temp",
-            "warning_level": 3,
-            "operator": ">",
-            "value": 85.0,
-            "enabled": true,
-            "description": "cell temperature"
+    #[tokio::test]
+    async fn create_rule_posts_full_body() -> anyhow::Result<()> {
+        let body = json!({
+            "service_type": "io", "channel_id": 1001, "data_type": "T", "point_id": 5,
+            "rule_name": "over-temp", "warning_level": 3, "operator": ">", "value": 85.0,
+            "enabled": true, "description": "cell temperature"
         });
-        let v = client.create_rule(&body, true).await.unwrap();
-
-        assert_eq!(v["id"], 7);
+        let request = write("POST", "/rules").and(body_json(&body));
+        let (_server, client) = mock(request, ok(json!({"id":7}))).await?;
+        assert_eq!(client.create_rule(&body, true).await?["id"], 7);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn update_rule_uses_put_and_forwards_the_body() {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/rules/7"))
-            // Assert the body: without this, an implementation that never
-            // forwards the request body would still pass.
-            .and(body_json(serde_json::json!({ "value": 90.0 })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client
-            .update_rule(7, &serde_json::json!({ "value": 90.0 }), true)
-            .await
-            .unwrap();
+    async fn update_rule_uses_put_and_forwards_the_body() -> anyhow::Result<()> {
+        let body = json!({"value": 90.0});
+        let request = write("PUT", "/rules/7").and(body_json(&body));
+        let (_server, client) = mock(request, ok(json!({}))).await?;
+        client.update_rule(7, &body, true).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn delete_rule_uses_delete() {
-        let server = MockServer::start().await;
-        Mock::given(method("DELETE"))
-            .and(path("/rules/7"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client.delete_rule(7, true).await.unwrap();
+    async fn delete_rule_uses_delete() -> anyhow::Result<()> {
+        let (_server, client) = mock(write("DELETE", "/rules/7"), ok(json!({}))).await?;
+        client.delete_rule(7, true).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn enable_uses_patch_on_the_enable_path() {
-        let server = MockServer::start().await;
-        Mock::given(method("PATCH"))
-            .and(path("/rules/7/enable"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // Only /enable is mounted. If set_rule_enabled(_, true) ever targets
-        // /disable, wiremock 404s and this fails — which is the point.
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client.set_rule_enabled(7, true, true).await.unwrap();
+    async fn enable_uses_patch_on_the_enable_path() -> anyhow::Result<()> {
+        let (_server, client) = mock(write("PATCH", "/rules/7/enable"), ok(json!({}))).await?;
+        client.set_rule_enabled(7, true, true).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn disable_uses_patch_on_the_disable_path() {
-        let server = MockServer::start().await;
-        Mock::given(method("PATCH"))
-            .and(path("/rules/7/disable"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client.set_rule_enabled(7, false, true).await.unwrap();
+    async fn disable_uses_patch_on_the_disable_path() -> anyhow::Result<()> {
+        let (_server, client) = mock(write("PATCH", "/rules/7/disable"), ok(json!({}))).await?;
+        client.set_rule_enabled(7, false, true).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn delete_rule_surfaces_inline_error_message() {
-        let server = MockServer::start().await;
-        Mock::given(method("DELETE"))
-            .and(path("/rules/999"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(
-                serde_json::json!({ "success": false, "message": "Rule 999 not found", "data": null }),
-            ))
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
+    async fn delete_rule_surfaces_inline_error_message() -> anyhow::Result<()> {
+        let response = rejected(404, "Rule 999 not found");
+        let (_server, client) = mock(write("DELETE", "/rules/999"), response).await?;
         let err = client.delete_rule(999, true).await.unwrap_err().to_string();
-
         assert!(err.contains("Rule 999 not found"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn create_rule_surfaces_inline_error_message() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/rules"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "success": false,
-                "message": "Invalid operator. Allowed: >, <, >=, <=, ==, !=",
-                "data": null,
-            })))
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
+    async fn create_rule_surfaces_inline_error_message() -> anyhow::Result<()> {
+        let response = rejected(400, "Invalid operator. Allowed: >, <, >=, <=, ==, !=");
+        let (_server, client) = mock(write("POST", "/rules"), response).await?;
+        let body = json!({"operator": "?"});
         let err = client
-            .create_rule(&serde_json::json!({ "operator": "?" }), true)
+            .create_rule(&body, true)
             .await
             .unwrap_err()
             .to_string();
-
         assert!(err.contains("Invalid operator"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn update_rule_surfaces_inline_error_message() {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/rules/7"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(
-                serde_json::json!({ "success": false, "message": "Rule 7 not found", "data": null }),
-            ))
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
+    async fn update_rule_surfaces_inline_error_message() -> anyhow::Result<()> {
+        let response = rejected(404, "Rule 7 not found");
+        let (_server, client) = mock(write("PUT", "/rules/7"), response).await?;
+        let body = json!({"value":90.0});
         let err = client
-            .update_rule(7, &serde_json::json!({ "value": 90.0 }), true)
+            .update_rule(7, &body, true)
             .await
             .unwrap_err()
             .to_string();
-
         assert!(err.contains("Rule 7 not found"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn enable_error_names_the_enable_action() {
-        // Only /enable is mounted, and its context string must say "enable" so a
-        // script looping over both operations can tell which one failed (Fix 3).
-        let server = MockServer::start().await;
-        Mock::given(method("PATCH"))
-            .and(path("/rules/7/enable"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        let err = client
-            .set_rule_enabled(7, true, true)
-            .await
-            .unwrap_err()
-            .to_string();
-
+    async fn enable_error_names_the_enable_action() -> anyhow::Result<()> {
+        let err = toggle_error(true, "/rules/7/enable").await?;
         assert!(err.contains("Failed to enable alarm rule"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reads_attach_bearer_token_when_present() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/rules"))
-            .and(header("authorization", "Bearer signed-access-token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({ "success": true, "data": { "list": [], "total": 0 } }),
-            ))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client
-            .list_rules(None, None, None, None, 1, 50)
-            .await
-            .unwrap();
+    async fn disable_error_names_the_disable_action() -> anyhow::Result<()> {
+        let err = toggle_error(false, "/rules/7/disable").await?;
+        assert!(err.contains("Failed to disable alarm rule"), "{err}");
+        Ok(())
     }
 
-    #[tokio::test]
-    async fn reads_without_token_carry_no_authorization_header() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/alert-statistics"))
-            .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "success": true, "data": {} })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient {
-            client: Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
-        client.get_statistics().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn disable_error_names_the_disable_action() {
-        let server = MockServer::start().await;
-        Mock::given(method("PATCH"))
-            .and(path("/rules/7/disable"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&server)
-            .await;
-
-        let client = AlarmClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        let err = client
-            .set_rule_enabled(7, false, true)
+    async fn toggle_error(enabled: bool, route: &str) -> anyhow::Result<String> {
+        let (_server, client) = mock(write("PATCH", route), ResponseTemplate::new(500)).await?;
+        Ok(client
+            .set_rule_enabled(7, enabled, true)
             .await
             .unwrap_err()
-            .to_string();
+            .to_string())
+    }
 
-        assert!(err.contains("Failed to disable alarm rule"), "{err}");
+    #[tokio::test]
+    async fn reads_attach_bearer_token_when_present() -> anyhow::Result<()> {
+        let request = Mock::given(method("GET"))
+            .and(path("/rules"))
+            .and(header("authorization", "Bearer signed-access-token"));
+        let response = ok(json!({"success":true,"data":{"list":[],"total":0}}));
+        let (_server, client) = mock(request, response).await?;
+        client.list_rules(None, None, None, None, 1, 50).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reads_without_token_carry_no_authorization_header() -> anyhow::Result<()> {
+        let request = Mock::given(method("GET"))
+            .and(path("/alert-statistics"))
+            .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"));
+        let response = ok(json!({"success": true, "data": {}}));
+        let (_server, mut client) = mock(request, response).await?;
+        client.access_token = None;
+        client.get_statistics().await?;
+        Ok(())
     }
 }

@@ -4,10 +4,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use clap::Subcommand;
-use reqwest::Client;
 use serde_json::Value;
 
-use crate::output::{parse_error_body, print_action, print_value};
+use crate::output::{print_action, print_value, send_json};
 
 #[derive(Subcommand)]
 pub enum NetCommands {
@@ -140,64 +139,17 @@ async fn handle_cert_command(cmd: CertCommands, base_url: &str, json: bool) -> R
     Ok(())
 }
 
-pub(crate) struct NetClient {
-    client: Client,
-    base_url: String,
-    access_token: Option<String>,
-}
+crate::transport_security::service_client!(NetClient, trim_end_matches('/'));
 
 impl NetClient {
-    pub(crate) fn new(base_url: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.trim_end_matches('/').to_string(),
-            access_token: std::env::var("AETHER_ACCESS_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty() && value.trim() == value),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_access_token(base_url: &str, access_token: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.trim_end_matches('/').to_string(),
-            access_token: Some(access_token.to_string()),
-        })
-    }
-
-    /// Attaches the session Bearer token when one is present. Requests without
-    /// a token go out unauthenticated and let the gateway respond 401.
-    fn apply_auth(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
-        match &self.access_token {
-            Some(token) => {
-                crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-                Ok(request.bearer_auth(token))
-            },
-            None => Ok(request),
-        }
-    }
-
     pub(crate) async fn mqtt_status(&self) -> Result<Value> {
         let request = self.client.get(format!("{}/mqtt/status", self.base_url));
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to get MQTT status", resp).await)
-        }
+        send_json(self.apply_auth(request)?, "Failed to get MQTT status").await
     }
 
     pub(crate) async fn mqtt_config(&self) -> Result<Value> {
         let request = self.client.get(format!("{}/mqtt/config", self.base_url));
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to get uplink config", resp).await)
-        }
+        send_json(self.apply_auth(request)?, "Failed to get uplink config").await
     }
 
     pub(crate) async fn mqtt_config_set(&self, cfg: &Value) -> Result<Value> {
@@ -206,13 +158,7 @@ impl NetClient {
             .post(format!("{}/mqtt/config", self.base_url))
             .header("x-aether-confirmed", "true")
             .json(cfg);
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to update uplink config", resp).await)
-        }
+        send_json(self.apply_auth(request)?, "Failed to update uplink config").await
     }
 
     pub(crate) async fn mqtt_reconnect(&self) -> Result<Value> {
@@ -230,26 +176,14 @@ impl NetClient {
             .client
             .post(format!("{}{}", self.base_url, path))
             .header("x-aether-confirmed", "true");
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body(context, resp).await)
-        }
+        send_json(self.apply_auth(request)?, context).await
     }
 
     pub(crate) async fn cert_info(&self) -> Result<Value> {
         let request = self
             .client
             .get(format!("{}/certificate/info", self.base_url));
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to get certificate info", resp).await)
-        }
+        send_json(self.apply_auth(request)?, "Failed to get certificate info").await
     }
 
     pub(crate) async fn cert_delete(&self, cert_type: &str) -> Result<Value> {
@@ -257,13 +191,7 @@ impl NetClient {
             .client
             .delete(format!("{}/certificate/{}", self.base_url, cert_type))
             .header("x-aether-confirmed", "true");
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to delete certificate", resp).await)
-        }
+        send_json(self.apply_auth(request)?, "Failed to delete certificate").await
     }
 
     pub(crate) async fn cert_upload(&self, cert_type: &str, file: &Path) -> Result<Value> {
@@ -291,25 +219,30 @@ impl NetClient {
             .post(format!("{}/certificate/upload", self.base_url))
             .header("x-aether-confirmed", "true")
             .multipart(form);
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(parse_error_body("Failed to upload certificate", resp).await)
-        }
+        send_json(self.apply_auth(request)?, "Failed to upload certificate").await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::NetClient;
-    use reqwest::Client;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    #[test]
+    fn uplink_clients_strip_trailing_slashes_in_both_constructors() -> anyhow::Result<()> {
+        let base = "http://localhost:6005/api/v1/uplink";
+        let url = format!("{base}///");
+        assert_eq!(NetClient::new(&url)?.base_url, base);
+        assert_eq!(
+            NetClient::with_access_token(&url, "test-token")?.base_url,
+            base
+        );
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn reads_attach_bearer_token_when_present() {
+    async fn reads_attach_bearer_token_when_present() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/mqtt/status"))
@@ -321,12 +254,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client.mqtt_status().await.unwrap();
+        let client = NetClient::with_access_token(&server.uri(), "signed-access-token")?;
+        client.mqtt_status().await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reads_without_token_carry_no_authorization_header() {
+    async fn reads_without_token_carry_no_authorization_header() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/mqtt/status"))
@@ -338,16 +272,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient {
-            client: Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
-        client.mqtt_status().await.unwrap();
+        let client = NetClient::from_token(&server.uri(), None)?;
+        client.mqtt_status().await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_status_gets_the_status_endpoint() {
+    async fn mqtt_status_gets_the_status_endpoint() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/mqtt/status"))
@@ -358,14 +289,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
-        let v = client.mqtt_status().await.unwrap();
+        let client = NetClient::new(&server.uri())?;
+        let v = client.mqtt_status().await?;
 
         assert_eq!(v["connected"], true);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_status_surfaces_server_message_on_error() {
+    async fn mqtt_status_surfaces_server_message_on_error() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/mqtt/status"))
@@ -375,14 +307,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
+        let client = NetClient::new(&server.uri())?;
         let err = client.mqtt_status().await.unwrap_err().to_string();
 
         assert!(err.contains("broker unreachable"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_config_get_hits_config_endpoint() {
+    async fn mqtt_config_get_hits_config_endpoint() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/mqtt/config"))
@@ -393,14 +326,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
-        let v = client.mqtt_config().await.unwrap();
+        let client = NetClient::new(&server.uri())?;
+        let v = client.mqtt_config().await?;
 
         assert_eq!(v["host"], "h");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_config_surfaces_server_message_on_error() {
+    async fn mqtt_config_surfaces_server_message_on_error() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/mqtt/config"))
@@ -410,14 +344,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
+        let client = NetClient::new(&server.uri())?;
         let err = client.mqtt_config().await.unwrap_err().to_string();
 
         assert!(err.contains("config store unreadable"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_config_set_posts_the_body_verbatim() {
+    async fn mqtt_config_set_posts_the_body_verbatim() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/mqtt/config"))
@@ -432,13 +367,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
+        let client = NetClient::new(&server.uri())?;
         let cfg = serde_json::json!({ "host": "new", "port": 1883 });
-        client.mqtt_config_set(&cfg).await.unwrap();
+        client.mqtt_config_set(&cfg).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_config_set_surfaces_server_message_on_error() {
+    async fn mqtt_config_set_surfaces_server_message_on_error() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/mqtt/config"))
@@ -448,7 +384,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
+        let client = NetClient::new(&server.uri())?;
         let err = client
             .mqtt_config_set(&serde_json::json!({ "host": "new" }))
             .await
@@ -456,10 +392,11 @@ mod tests {
             .to_string();
 
         assert!(err.contains("invalid broker_port"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_reconnect_posts_its_endpoint() {
+    async fn mqtt_reconnect_posts_its_endpoint() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/mqtt/reconnect"))
@@ -469,12 +406,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
-        client.mqtt_reconnect().await.unwrap();
+        let client = NetClient::new(&server.uri())?;
+        client.mqtt_reconnect().await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_reconnect_surfaces_server_message_on_error() {
+    async fn mqtt_reconnect_surfaces_server_message_on_error() -> anyhow::Result<()> {
         // Only /reconnect is mounted, and the assertion pins both the context
         // string ("Failed to reconnect MQTT") and the server's message — that's
         // what proves this hit its own path, not mqtt_disconnect's.
@@ -487,15 +425,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
+        let client = NetClient::new(&server.uri())?;
         let err = client.mqtt_reconnect().await.unwrap_err().to_string();
 
         assert!(err.contains("Failed to reconnect MQTT"), "{err}");
         assert!(err.contains("broker unreachable"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_disconnect_posts_its_endpoint() {
+    async fn mqtt_disconnect_posts_its_endpoint() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/mqtt/disconnect"))
@@ -505,12 +444,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
-        client.mqtt_disconnect().await.unwrap();
+        let client = NetClient::new(&server.uri())?;
+        client.mqtt_disconnect().await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mqtt_disconnect_surfaces_server_message_on_error() {
+    async fn mqtt_disconnect_surfaces_server_message_on_error() -> anyhow::Result<()> {
         // Only /disconnect is mounted; the context string ("Failed to disconnect
         // MQTT") and message together prove this is disconnect's own path, not
         // mqtt_reconnect's.
@@ -523,15 +463,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
+        let client = NetClient::new(&server.uri())?;
         let err = client.mqtt_disconnect().await.unwrap_err().to_string();
 
         assert!(err.contains("Failed to disconnect MQTT"), "{err}");
         assert!(err.contains("client not connected"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn cert_info_gets_info_endpoint() {
+    async fn cert_info_gets_info_endpoint() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/certificate/info"))
@@ -543,14 +484,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
-        let v = client.cert_info().await.unwrap();
+        let client = NetClient::new(&server.uri())?;
+        let v = client.cert_info().await?;
 
         assert_eq!(v["ca_cert"], "present");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn cert_info_surfaces_server_message_on_error() {
+    async fn cert_info_surfaces_server_message_on_error() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/certificate/info"))
@@ -560,14 +502,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
+        let client = NetClient::new(&server.uri())?;
         let err = client.cert_info().await.unwrap_err().to_string();
 
         assert!(err.contains("cert store unreadable"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn cert_delete_uses_delete_with_cert_type_in_path() {
+    async fn cert_delete_uses_delete_with_cert_type_in_path() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("DELETE"))
             .and(path("/certificate/client_key"))
@@ -577,12 +520,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
-        client.cert_delete("client_key").await.unwrap();
+        let client = NetClient::new(&server.uri())?;
+        client.cert_delete("client_key").await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn cert_delete_surfaces_server_message_on_error() {
+    async fn cert_delete_surfaces_server_message_on_error() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("DELETE"))
             .and(path("/certificate/client_key"))
@@ -593,7 +537,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = NetClient::new(&server.uri()).unwrap();
+        let client = NetClient::new(&server.uri())?;
         let err = client
             .cert_delete("client_key")
             .await
@@ -601,10 +545,11 @@ mod tests {
             .to_string();
 
         assert!(err.contains("certificate client_key not found"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn cert_upload_posts_multipart_with_cert_type_and_file_fields() {
+    async fn cert_upload_posts_multipart_with_cert_type_and_file_fields() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/certificate/upload"))
@@ -628,17 +573,18 @@ mod tests {
             .mount(&server)
             .await;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let cert = dir.path().join("ca.pem");
-        std::fs::write(&cert, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        std::fs::write(&cert, b"-----BEGIN CERTIFICATE-----\n")?;
 
-        let client = NetClient::new(&server.uri()).unwrap();
-        client.cert_upload("client_key", &cert).await.unwrap();
+        let client = NetClient::new(&server.uri())?;
+        client.cert_upload("client_key", &cert).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn cert_upload_reports_missing_file_without_touching_the_network() {
-        let client = NetClient::new("http://127.0.0.1:1").unwrap();
+    async fn cert_upload_reports_missing_file_without_touching_the_network() -> anyhow::Result<()> {
+        let client = NetClient::new("http://127.0.0.1:1")?;
         let err = client
             .cert_upload("ca_cert", std::path::Path::new("/nonexistent/ca.pem"))
             .await
@@ -646,10 +592,11 @@ mod tests {
             .to_string();
 
         assert!(err.contains("/nonexistent/ca.pem"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn cert_upload_surfaces_server_message_on_error() {
+    async fn cert_upload_surfaces_server_message_on_error() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/certificate/upload"))
@@ -660,11 +607,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let cert = dir.path().join("ca.pem");
-        std::fs::write(&cert, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        std::fs::write(&cert, b"-----BEGIN CERTIFICATE-----\n")?;
 
-        let client = NetClient::new(&server.uri()).unwrap();
+        let client = NetClient::new(&server.uri())?;
         let err = client
             .cert_upload("ca_cert", &cert)
             .await
@@ -672,5 +619,6 @@ mod tests {
             .to_string();
 
         assert!(err.contains("Unsupported file format"), "{err}");
+        Ok(())
     }
 }

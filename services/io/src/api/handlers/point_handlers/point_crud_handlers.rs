@@ -5,7 +5,7 @@
 use crate::api::dto::{AppError, SuccessResponse};
 use crate::api::routes::AppState;
 use crate::point_topology::{
-    PointDefinitionMutation, PointKind, PointMutation, PointPatchMutation, PointTopologyAcceptance,
+    PointDefinitionMutation, PointKind, PointMutation, PointTopologyAcceptance,
     PointTopologyMutation, PointTopologyMutationResult,
 };
 use axum::{
@@ -147,36 +147,9 @@ fn parse_create_definition(
     })
 }
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictPointUpdateRequest {
-    signal_name: Option<String>,
-    description: Option<String>,
-    unit: Option<String>,
-    scale: Option<f64>,
-    offset: Option<f64>,
-    data_type: Option<String>,
-    reverse: Option<bool>,
-    min_value: Option<f64>,
-    max_value: Option<f64>,
-    step: Option<f64>,
-}
-
 fn parse_update_request(payload: serde_json::Value) -> Result<PointUpdateRequest, AppError> {
-    let request: StrictPointUpdateRequest = serde_json::from_value(payload)
-        .map_err(|error| AppError::bad_request(format!("Invalid request body: {error}")))?;
-    Ok(PointUpdateRequest {
-        signal_name: request.signal_name,
-        description: request.description,
-        unit: request.unit,
-        scale: request.scale,
-        offset: request.offset,
-        data_type: request.data_type,
-        reverse: request.reverse,
-        min_value: request.min_value,
-        max_value: request.max_value,
-        step: request.step,
-    })
+    serde_json::from_value(payload)
+        .map_err(|error| AppError::bad_request(format!("Invalid request body: {error}")))
 }
 
 // ----------------------------------------------------------------------------
@@ -214,32 +187,17 @@ pub async fn create_telemetry_point_handler(
     headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
-    let definition = parse_create_definition(payload, channel_id, point_id, PointKind::Telemetry)?;
-
-    let acceptance = boundary
-        .mutate(
-            &headers,
-            PointTopologyMutation::single(
-                channel_id,
-                PointMutation::Create {
-                    kind: PointKind::Telemetry,
-                    definition,
-                    force: false,
-                },
-            ),
-        )
-        .await?;
-
-    tracing::debug!("Ch{}:T:{} created", channel_id, point_id);
-    trigger_channel_reload_if_needed(channel_id, &state, reload_query.auto_reload).await;
-
-    Ok(Json(SuccessResponse::new(accepted_result(
-        acceptance,
+    create_point_inner(
         channel_id,
-        "T".to_string(),
+        PointKind::Telemetry,
         point_id,
-        "Telemetry point created successfully".to_string(),
-    ))))
+        state,
+        reload_query,
+        boundary,
+        headers,
+        payload,
+    )
+    .await
 }
 
 /// Create a new signal point (Signal / type "S").
@@ -272,39 +230,23 @@ pub async fn create_signal_point_handler(
     headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
-    let definition = parse_create_definition(payload, channel_id, point_id, PointKind::Signal)?;
-
-    let acceptance = boundary
-        .mutate(
-            &headers,
-            PointTopologyMutation::single(
-                channel_id,
-                PointMutation::Create {
-                    kind: PointKind::Signal,
-                    definition,
-                    force: false,
-                },
-            ),
-        )
-        .await?;
-
-    tracing::debug!("Ch{}:S:{} created", channel_id, point_id);
-    trigger_channel_reload_if_needed(channel_id, &state, reload_query.auto_reload).await;
-
-    Ok(Json(SuccessResponse::new(accepted_result(
-        acceptance,
+    create_point_inner(
         channel_id,
-        "S".to_string(),
+        PointKind::Signal,
         point_id,
-        "Signal point created successfully".to_string(),
-    ))))
+        state,
+        reload_query,
+        boundary,
+        headers,
+        payload,
+    )
+    .await
 }
 
-/// Internal: create control or adjustment point (identical schema)
 #[allow(clippy::too_many_arguments)]
-async fn create_ca_point_inner(
+async fn create_point_inner(
     channel_id: u32,
-    point_type: &str,
+    kind: PointKind,
     point_id: u32,
     state: AppState,
     reload_query: crate::api::dto::AutoReloadQuery,
@@ -312,7 +254,7 @@ async fn create_ca_point_inner(
     headers: HeaderMap,
     payload: serde_json::Value,
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
-    let kind = PointKind::parse(point_type).map_err(AppError::bad_request)?;
+    let point_type = kind.code();
     let definition = parse_create_definition(payload, channel_id, point_id, kind)?;
     let acceptance = boundary
         .mutate(
@@ -328,10 +270,11 @@ async fn create_ca_point_inner(
         )
         .await?;
 
-    let type_name = match point_type {
-        "C" => "Control",
-        "A" => "Adjustment",
-        _ => point_type,
+    let type_name = match kind {
+        PointKind::Telemetry => "Telemetry",
+        PointKind::Signal => "Signal",
+        PointKind::Control => "Control",
+        PointKind::Adjustment => "Adjustment",
     };
     tracing::debug!("Ch{}:{}:{} created", channel_id, point_type, point_id);
     trigger_channel_reload_if_needed(channel_id, &state, reload_query.auto_reload).await;
@@ -376,9 +319,9 @@ pub async fn create_control_point_handler(
     headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
-    create_ca_point_inner(
+    create_point_inner(
         channel_id,
-        "C",
+        PointKind::Control,
         point_id,
         state,
         reload_query,
@@ -420,9 +363,9 @@ pub async fn create_adjustment_point_handler(
     headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
-    create_ca_point_inner(
+    create_point_inner(
         channel_id,
-        "A",
+        PointKind::Adjustment,
         point_id,
         state,
         reload_query,
@@ -437,18 +380,10 @@ pub async fn create_adjustment_point_handler(
 // Update Point Handler (Universal for all types)
 // ----------------------------------------------------------------------------
 
-/// Update the definition of a point of any type (unified entry point).
-///
-/// Paired with the four create endpoints — `point_type` in the path determines which
-/// table to update. Updatable fields include register address, scale factor, unit, and
-/// alarm limits. Changing `point_id` or `channel_id` is not allowed (delete and
-/// recreate instead, to avoid breaking SHM slot mappings). The new configuration takes
-/// effect on the next poll cycle; no channel restart is required.
-/// All four point tables share the same updatable columns,
-/// so a single parameterized query works for all types.
-pub(super) async fn update_point_handler_inner(
+/// Update metadata only. Protocol addresses have a separate mapping route.
+async fn update_point_handler_inner(
     channel_id: u32,
-    point_type: &str,
+    kind: PointKind,
     point_id: u32,
     state: AppState,
     reload_query: crate::api::dto::AutoReloadQuery,
@@ -456,8 +391,7 @@ pub(super) async fn update_point_handler_inner(
     headers: HeaderMap,
     update: PointUpdateRequest,
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
-    let point_type_upper = point_type.to_ascii_uppercase();
-    let kind = PointKind::parse(point_type).map_err(AppError::bad_request)?;
+    let point_type = kind.code();
     let acceptance = boundary
         .mutate(
             &headers,
@@ -466,30 +400,19 @@ pub(super) async fn update_point_handler_inner(
                 PointMutation::Update {
                     kind,
                     point_id,
-                    patch: PointPatchMutation {
-                        signal_name: update.signal_name,
-                        description: update.description,
-                        unit: update.unit,
-                        scale: update.scale,
-                        offset: update.offset,
-                        data_type: update.data_type,
-                        reverse: update.reverse,
-                        minimum: update.min_value,
-                        maximum: update.max_value,
-                        step: update.step,
-                    },
+                    patch: update.into_patch(),
                 },
             ),
         )
         .await?;
 
-    tracing::debug!("Ch{}:{}:{} updated", channel_id, point_type_upper, point_id);
+    tracing::debug!("Ch{}:{}:{} updated", channel_id, point_type, point_id);
     trigger_channel_reload_if_needed(channel_id, &state, reload_query.auto_reload).await;
 
     Ok(Json(SuccessResponse::new(accepted_result(
         acceptance,
         channel_id,
-        point_type_upper,
+        point_type.to_string(),
         point_id,
         "Point updated successfully".to_string(),
     ))))
@@ -499,24 +422,17 @@ pub(super) async fn update_point_handler_inner(
 // Delete Point Handler
 // ----------------------------------------------------------------------------
 
-/// Delete a point of any type.
-///
-/// Removes the row from the corresponding `{type}_points` table and clears the
-/// associated `protocol_mappings`. The exact SHM manifest is rebuilt without
-/// the deleted address. If the point is the target of a M2C routing entry,
-/// that route becomes stale but is not cascade-deleted — orphaned routing
-/// entries must be cleaned up separately.
-pub(super) async fn delete_point_handler_inner(
+/// Delete a point after verifying no logical route still references it.
+async fn delete_point_handler_inner(
     channel_id: u32,
-    point_type: &str,
+    kind: PointKind,
     point_id: u32,
     state: AppState,
     reload_query: crate::api::dto::AutoReloadQuery,
     boundary: PointTopologyHttpBoundary,
     headers: HeaderMap,
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
-    let point_type_upper = point_type.to_ascii_uppercase();
-    let kind = PointKind::parse(point_type).map_err(AppError::bad_request)?;
+    let point_type = kind.code();
     let acceptance = boundary
         .mutate(
             &headers,
@@ -524,14 +440,14 @@ pub(super) async fn delete_point_handler_inner(
         )
         .await?;
 
-    tracing::debug!("Ch{}:{}:{} deleted", channel_id, point_type_upper, point_id);
+    tracing::debug!("Ch{}:{}:{} deleted", channel_id, point_type, point_id);
 
     trigger_channel_reload_if_needed(channel_id, &state, reload_query.auto_reload).await;
 
     Ok(Json(SuccessResponse::new(accepted_result(
         acceptance,
         channel_id,
-        point_type_upper,
+        point_type.to_string(),
         point_id,
         "Point deleted successfully".to_string(),
     ))))
@@ -571,7 +487,7 @@ pub async fn update_telemetry_point_handler(
     let update = parse_update_request(payload)?;
     update_point_handler_inner(
         channel_id,
-        "T",
+        PointKind::Telemetry,
         point_id,
         state,
         reload_query,
@@ -610,7 +526,7 @@ pub async fn update_signal_point_handler(
     let update = parse_update_request(payload)?;
     update_point_handler_inner(
         channel_id,
-        "S",
+        PointKind::Signal,
         point_id,
         state,
         reload_query,
@@ -649,7 +565,7 @@ pub async fn update_control_point_handler(
     let update = parse_update_request(payload)?;
     update_point_handler_inner(
         channel_id,
-        "C",
+        PointKind::Control,
         point_id,
         state,
         reload_query,
@@ -688,7 +604,7 @@ pub async fn update_adjustment_point_handler(
     let update = parse_update_request(payload)?;
     update_point_handler_inner(
         channel_id,
-        "A",
+        PointKind::Adjustment,
         point_id,
         state,
         reload_query,
@@ -725,7 +641,7 @@ pub async fn delete_telemetry_point_handler(
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
     delete_point_handler_inner(
         channel_id,
-        "T",
+        PointKind::Telemetry,
         point_id,
         state,
         reload_query,
@@ -759,7 +675,7 @@ pub async fn delete_signal_point_handler(
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
     delete_point_handler_inner(
         channel_id,
-        "S",
+        PointKind::Signal,
         point_id,
         state,
         reload_query,
@@ -793,7 +709,7 @@ pub async fn delete_control_point_handler(
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
     delete_point_handler_inner(
         channel_id,
-        "C",
+        PointKind::Control,
         point_id,
         state,
         reload_query,
@@ -827,7 +743,7 @@ pub async fn delete_adjustment_point_handler(
 ) -> Result<Json<SuccessResponse<PointCrudResult>>, AppError> {
     delete_point_handler_inner(
         channel_id,
-        "A",
+        PointKind::Adjustment,
         point_id,
         state,
         reload_query,

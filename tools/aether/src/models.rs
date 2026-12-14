@@ -2,6 +2,7 @@
 //!
 //! Provides functionality to manage products and instances via HTTP API
 
+use crate::output::{confirm_delete, print_labeled};
 use anyhow::Result;
 use clap::Subcommand;
 use tracing::info;
@@ -153,24 +154,12 @@ async fn handle_product_command(cmd: ProductCommands, base_url: &str, json: bool
         ProductCommands::List => {
             let client = client::ModelClient::new(base_url)?;
             let products = client.list_products().await?;
-            if json {
-                crate::output::print_success(&products);
-            } else {
-                println!("Products: {}", serde_json::to_string_pretty(&products)?);
-            }
+            print_labeled("Products", &products, json)?;
         },
         ProductCommands::Get { name } => {
             let client = client::ModelClient::new(base_url)?;
             let product = client.get_product(&name).await?;
-            if json {
-                crate::output::print_success(&product);
-            } else {
-                println!(
-                    "Product '{}': {}",
-                    name,
-                    serde_json::to_string_pretty(&product)?
-                );
-            }
+            print_labeled(format_args!("Product '{name}'"), &product, json)?;
         },
     }
     Ok(())
@@ -182,19 +171,16 @@ async fn handle_instance_command(cmd: InstanceCommands, base_url: &str, json: bo
     match cmd {
         InstanceCommands::List { product } => {
             let instances = client.list_instances(product.as_deref()).await?;
-            if json {
-                crate::output::print_success(&instances);
-            } else {
-                println!("Instances: {}", serde_json::to_string_pretty(&instances)?);
-            }
+            print_labeled("Instances", &instances, json)?;
         },
         InstanceCommands::Create {
             product,
             name,
             props,
         } => {
-            let props_map: std::collections::HashMap<String, String> = props.into_iter().collect();
-            client.create_instance(&product, &name, props_map).await?;
+            client
+                .create_instance(&product, &name, props.into_iter().collect())
+                .await?;
             if json {
                 crate::output::print_ok();
             } else {
@@ -203,19 +189,12 @@ async fn handle_instance_command(cmd: InstanceCommands, base_url: &str, json: bo
         },
         InstanceCommands::Get { name } => {
             let instance = client.get_instance(&name).await?;
-            if json {
-                crate::output::print_success(&instance);
-            } else {
-                println!(
-                    "Instance '{}': {}",
-                    name,
-                    serde_json::to_string_pretty(&instance)?
-                );
-            }
+            print_labeled(format_args!("Instance '{name}'"), &instance, json)?;
         },
         InstanceCommands::Update { name, props } => {
-            let props_map: std::collections::HashMap<String, String> = props.into_iter().collect();
-            client.update_instance(&name, props_map).await?;
+            client
+                .update_instance(&name, props.into_iter().collect())
+                .await?;
             if json {
                 crate::output::print_ok();
             } else {
@@ -224,14 +203,8 @@ async fn handle_instance_command(cmd: InstanceCommands, base_url: &str, json: bo
         },
         InstanceCommands::Delete { name, force } => {
             // In json mode, skip interactive confirmation (agents can't prompt)
-            if !force && !json {
-                println!("Delete instance '{}'? [y/N]", name);
-                let mut input = String::new();
-                std::io::stdin().read_line(&mut input)?;
-                if !input.trim().eq_ignore_ascii_case("y") {
-                    println!("Cancelled");
-                    return Ok(());
-                }
+            if !force && !json && !confirm_delete(format_args!("instance '{name}'"))? {
+                return Ok(());
             }
 
             client.delete_instance(&name).await?;
@@ -254,11 +227,7 @@ async fn handle_instance_command(cmd: InstanceCommands, base_url: &str, json: bo
                 },
             };
             let data = client.get_instance_data(instance_id, data_type).await?;
-            if json {
-                crate::output::print_success(&data);
-            } else {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            }
+            crate::output::print_value(&data, json);
         },
         InstanceCommands::Action {
             instance_id,

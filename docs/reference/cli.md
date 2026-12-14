@@ -546,7 +546,7 @@ Usage: aether channels points update [OPTIONS] <CHANNEL_ID> <POINT_TYPE> <POINT_
 | `--unit <UNIT>` | Unit |
 | `--scale <SCALE>` | Scale factor |
 | `--description <DESCRIPTION>` | Description |
-| `--protocol-mapping <JSON>` | Replace the point's protocol address mapping |
+| `--protocol-mapping <JSON>` | Replace only the protocol mapping. Update other fields separately using a fresh channel revision. |
 | `--expected-revision <N>` | Channel revision this mutation expects |
 | `--confirmed` | Confirm the governed point-topology mutation |
 
@@ -576,18 +576,20 @@ aether channels points remove 1001 T 101 --force \
 
 ### channels points batch
 
-Batch create/update/delete points from a JSON file.
+Apply all point changes from a JSON file in one transaction. If any operation fails, the channel revision and all point changes roll back together.
 
 ```
-Usage: aether channels points batch [OPTIONS] --file <FILE> <CHANNEL_ID>
+Usage: aether channels points batch [OPTIONS] --file <FILE> --expected-revision <N> <CHANNEL_ID>
 ```
 
 | Flag | Description |
 |------|-------------|
 | `--file <FILE>` | Path to a JSON file: `{"create":[],"update":[],"delete":[]}` |
+| `--expected-revision <N>` | Channel revision from the latest channel read |
+| `--confirmed` | Confirm the entire batch |
 
 ```bash
-aether channels points batch 1001 --file points.json
+aether channels points batch 1001 --file points.json --expected-revision 6 --confirmed
 ```
 
 ### channels points mapping
@@ -1115,10 +1117,16 @@ Usage: aether services refresh [OPTIONS] [SERVICES]...
 | Flag | Description |
 |------|-------------|
 | `-p, --pull` | Also pull latest images before recreating |
-| `-s, --smart` | Use smart mode (only recreate if an image changed; stateful optional services remain explicit) |
+| `-s, --smart` | Check each selected container and recreate only those with changed or missing images or containers. |
+
+With Docker Compose, `--smart` checks the six core services by default. Name
+individual services to limit the check. TimescaleDB requires an explicit
+target and confirmation before recreation. In systemd mode, refresh restarts
+the selected units and ignores the image flags.
 
 ```bash
 aether services refresh --pull --smart
+aether services refresh --smart aether-api
 ```
 
 ## aether logs
@@ -1882,8 +1890,13 @@ aether history batch --series inst:9:M,101 --series inst:9:M,102 \
 
 ## aether top
 
-Interactive TUI dashboard for real-time monitoring. No command-specific
-flags.
+Monitor channels, instances, and rules through the API gateway. Only the
+current view refreshes each second. Press `Tab` to switch views, `Enter` on
+a channel or instance to inspect points, `Esc` to return, and `q` to quit.
+Press `r` for an immediate refresh.
+
+When `AETHER_ACCESS_TOKEN` is set, use a loopback address or an HTTPS
+`AETHER_API_URL` for authenticated requests.
 
 ```
 Usage: aether top [OPTIONS]

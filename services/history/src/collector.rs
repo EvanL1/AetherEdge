@@ -86,35 +86,23 @@ impl ShmHistoryCollector {
     ) -> PortResult<bool> {
         let snapshot = load_sqlite_live_topology(pool).await?;
         let current = self.current.load_full();
-        let physical_current = current
-            .topology
-            .as_ref()
-            .is_some_and(|topology| topology.validate_layouts().is_ok());
-
-        if current.digest == snapshot.digest() && physical_current {
-            return Ok(false);
-        }
-
-        let physical_layout_unchanged = current
-            .topology
-            .as_ref()
-            .is_some_and(|topology| layouts_match(topology, &snapshot));
-        if physical_current && physical_layout_unchanged {
-            let topology = Arc::clone(current.topology.as_ref().ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Permanent,
-                    "validated history generation is missing its SHM topology",
-                )
-            })?);
-            let next = Arc::new(HistoryGeneration {
-                slots: Arc::clone(&current.slots),
-                series: history_series_from_snapshot(&snapshot)?.into(),
-                topology: Some(Arc::clone(&topology)),
-                point_slot_count: snapshot.point_manifest().slot_count(),
-                digest: snapshot.digest(),
-            });
-            topology.with_validated_authority(|| self.current.store(next))?;
-            return Ok(true);
+        if let Some(topology) = &current.topology
+            && topology.validate_layouts().is_ok()
+        {
+            if current.digest == snapshot.digest() {
+                return Ok(false);
+            }
+            if layouts_match(topology, &snapshot) {
+                let next = Arc::new(HistoryGeneration {
+                    slots: Arc::clone(&current.slots),
+                    series: history_series_from_snapshot(&snapshot)?.into(),
+                    topology: Some(Arc::clone(topology)),
+                    point_slot_count: current.point_slot_count,
+                    digest: snapshot.digest(),
+                });
+                topology.with_validated_authority(|| self.current.store(next))?;
+                return Ok(true);
+            }
         }
 
         let config = config.clone();
@@ -128,13 +116,13 @@ impl ShmHistoryCollector {
                     )
                 })??;
         let candidate = Arc::new(candidate);
-        let topology = Arc::clone(candidate.topology.as_ref().ok_or_else(|| {
+        let topology = candidate.topology.as_ref().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Permanent,
                 "validated history candidate is missing its SHM topology",
             )
-        })?);
-        topology.with_validated_authority(|| self.current.store(candidate))?;
+        })?;
+        topology.with_validated_authority(|| self.current.store(Arc::clone(&candidate)))?;
         Ok(true)
     }
 }

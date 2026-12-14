@@ -2,9 +2,11 @@
 //!
 //! Provides functionality to manage channel-to-instance point routing via HTTP API
 
+use crate::output::{print_labeled, send_json};
+use crate::transport_security::{confirmed_request, require_access_token};
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
-use reqwest::{Client, Method};
+use reqwest::Method;
 use serde_json::Value;
 
 /// Physical point types valid as measurement destinations.
@@ -196,42 +198,9 @@ pub async fn handle_command(cmd: RoutingCommands, base_url: &str, json: bool) ->
     let client = RoutingClient::new(base_url)?;
 
     match cmd {
-        RoutingCommands::List { instance, channel } => match (instance, channel) {
-            (Some(_), Some(_)) => {
-                anyhow::bail!("Use either --instance or --channel, not both");
-            },
-            (Some(id), None) => {
-                let result = client.list_by_instance(id).await?;
-                if json {
-                    crate::output::print_success(&result);
-                } else {
-                    println!(
-                        "Routing for instance {}: {}",
-                        id,
-                        serde_json::to_string_pretty(&result)?
-                    );
-                }
-            },
-            (None, Some(id)) => {
-                let result = client.list_by_channel(id).await?;
-                if json {
-                    crate::output::print_success(&result);
-                } else {
-                    println!(
-                        "Routing for channel {}: {}",
-                        id,
-                        serde_json::to_string_pretty(&result)?
-                    );
-                }
-            },
-            (None, None) => {
-                let result = client.list_all().await?;
-                if json {
-                    crate::output::print_success(&result);
-                } else {
-                    println!("Routing: {}", serde_json::to_string_pretty(&result)?);
-                }
-            },
+        RoutingCommands::List { instance, channel } => {
+            let (scope, result) = client.list(instance, channel).await?;
+            print_labeled(format_args!("Routing{scope}"), &result, json)?;
         },
         RoutingCommands::Measurement { command } => {
             let result = match command {
@@ -246,10 +215,10 @@ pub async fn handle_command(cmd: RoutingCommands, base_url: &str, json: bool) ->
                     confirmed,
                 } => {
                     client
-                        .upsert_measurement_route(
+                        .mutate_measurement_route(
                             instance_id,
                             measurement_point_id,
-                            RoutingTarget {
+                            RouteMutation::Upsert {
                                 channel_id,
                                 channel_type: channel_type.as_str(),
                                 channel_point_id,
@@ -267,9 +236,10 @@ pub async fn handle_command(cmd: RoutingCommands, base_url: &str, json: bool) ->
                     confirmed,
                 } => {
                     client
-                        .delete_measurement_route(
+                        .mutate_measurement_route(
                             instance_id,
                             measurement_point_id,
+                            RouteMutation::Delete,
                             expected_revision,
                             confirmed,
                         )
@@ -280,35 +250,26 @@ pub async fn handle_command(cmd: RoutingCommands, base_url: &str, json: bool) ->
                     measurement_point_id,
                     expected_revision,
                     confirmed,
-                } => {
-                    client
-                        .set_measurement_route_enabled(
-                            instance_id,
-                            measurement_point_id,
-                            true,
-                            expected_revision,
-                            confirmed,
-                        )
-                        .await?
-                },
-                MeasurementRoutingCommands::Disable {
+                }
+                | MeasurementRoutingCommands::Disable {
                     instance_id,
                     measurement_point_id,
                     expected_revision,
                     confirmed,
                 } => {
+                    let enabled = matches!(command, MeasurementRoutingCommands::Enable { .. });
                     client
-                        .set_measurement_route_enabled(
+                        .mutate_measurement_route(
                             instance_id,
                             measurement_point_id,
-                            false,
+                            RouteMutation::SetEnabled(enabled),
                             expected_revision,
                             confirmed,
                         )
                         .await?
                 },
             };
-            print_mutation_result("Measurement routing", &result, json)?;
+            print_labeled("Measurement routing", &result, json)?;
         },
         RoutingCommands::Action { command } => {
             let result = match command {
@@ -323,10 +284,10 @@ pub async fn handle_command(cmd: RoutingCommands, base_url: &str, json: bool) ->
                     confirmed,
                 } => {
                     client
-                        .upsert_action_route(
+                        .mutate_action_route(
                             instance_id,
                             action_point_id,
-                            RoutingTarget {
+                            RouteMutation::Upsert {
                                 channel_id,
                                 channel_type: channel_type.as_str(),
                                 channel_point_id,
@@ -344,9 +305,10 @@ pub async fn handle_command(cmd: RoutingCommands, base_url: &str, json: bool) ->
                     confirmed,
                 } => {
                     client
-                        .delete_action_route(
+                        .mutate_action_route(
                             instance_id,
                             action_point_id,
+                            RouteMutation::Delete,
                             expected_revision,
                             confirmed,
                         )
@@ -357,291 +319,129 @@ pub async fn handle_command(cmd: RoutingCommands, base_url: &str, json: bool) ->
                     action_point_id,
                     expected_revision,
                     confirmed,
-                } => {
-                    client
-                        .set_action_route_enabled(
-                            instance_id,
-                            action_point_id,
-                            true,
-                            expected_revision,
-                            confirmed,
-                        )
-                        .await?
-                },
-                ActionRoutingCommands::Disable {
+                }
+                | ActionRoutingCommands::Disable {
                     instance_id,
                     action_point_id,
                     expected_revision,
                     confirmed,
                 } => {
+                    let enabled = matches!(command, ActionRoutingCommands::Enable { .. });
                     client
-                        .set_action_route_enabled(
+                        .mutate_action_route(
                             instance_id,
                             action_point_id,
-                            false,
+                            RouteMutation::SetEnabled(enabled),
                             expected_revision,
                             confirmed,
                         )
                         .await?
                 },
             };
-            print_mutation_result("Action routing", &result, json)?;
+            print_labeled("Action routing", &result, json)?;
         },
     }
 
     Ok(())
 }
 
-fn print_mutation_result(label: &str, result: &Value, json: bool) -> Result<()> {
-    if json {
-        crate::output::print_success(result);
-    } else {
-        println!("{label}: {}", serde_json::to_string_pretty(result)?);
-    }
-    Ok(())
-}
-
 // HTTP client for routing management
-pub(crate) struct RoutingClient {
-    client: Client,
-    base_url: String,
-    access_token: Option<String>,
-}
+crate::transport_security::service_client!(RoutingClient);
 
-pub(crate) struct RoutingTarget<'a> {
-    pub(crate) channel_id: u32,
-    pub(crate) channel_type: &'a str,
-    pub(crate) channel_point_id: u32,
-    pub(crate) enabled: bool,
+pub(crate) enum RouteMutation<'a> {
+    Upsert {
+        channel_id: u32,
+        channel_type: &'a str,
+        channel_point_id: u32,
+        enabled: bool,
+    },
+    SetEnabled(bool),
+    Delete,
 }
 
 impl RoutingClient {
-    pub(crate) fn new(base_url: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.to_string(),
-            access_token: std::env::var("AETHER_ACCESS_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty() && value.trim() == value),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_access_token(base_url: &str, access_token: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.to_string(),
-            access_token: Some(access_token.to_string()),
-        })
-    }
-
-    fn apply_auth(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
-        match &self.access_token {
-            Some(token) => {
-                crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-                Ok(request.bearer_auth(token))
-            },
-            None => Ok(request),
-        }
-    }
-
     pub(crate) async fn list_all(&self) -> Result<Value> {
-        let request = self.client.get(format!("{}/api/routing", self.base_url));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            Err(anyhow::anyhow!(
-                "Failed to list routing: {} - {} (ensure automation is running)",
-                status,
-                text
-            ))
-        }
+        Ok(self.list(None, None).await?.1)
     }
 
-    async fn list_by_instance(&self, id: u32) -> Result<Value> {
-        let request = self
-            .client
-            .get(format!("{}/api/instances/{}/routing", self.base_url, id));
+    async fn list(&self, instance: Option<u32>, channel: Option<u32>) -> Result<(String, Value)> {
+        let (path, scope) = match (instance, channel) {
+            (Some(_), Some(_)) => anyhow::bail!("Use either --instance or --channel, not both"),
+            (Some(id), None) => (
+                format!("/api/instances/{id}/routing"),
+                format!(" for instance {id}"),
+            ),
+            (_, Some(id)) => (
+                format!("/api/routing/by-channel/{id}"),
+                format!(" for channel {id}"),
+            ),
+            _ => ("/api/routing".into(), String::new()),
+        };
+        let request = self.client.get(format!("{}{path}", self.base_url));
         let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            let status = response.status();
+        let status = response.status();
+        if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            Err(anyhow::anyhow!(
-                "Failed to list routing for instance {}: {} - {}",
-                id,
-                status,
-                text
-            ))
+            let hint = if scope.is_empty() {
+                " (ensure automation is running)"
+            } else {
+                ""
+            };
+            anyhow::bail!("Failed to list routing{scope}: {status} - {text}{hint}");
         }
+        Ok((scope, response.json().await?))
     }
 
-    async fn list_by_channel(&self, id: u32) -> Result<Value> {
-        let request = self
-            .client
-            .get(format!("{}/api/routing/by-channel/{}", self.base_url, id));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            Err(anyhow::anyhow!(
-                "Failed to list routing for channel {}: {} - {}",
-                id,
-                status,
-                text
-            ))
-        }
-    }
-
-    pub(crate) async fn upsert_measurement_route(
+    pub(crate) async fn mutate_measurement_route(
         &self,
         instance_id: u32,
         measurement_id: u32,
-        target: RoutingTarget<'_>,
+        mutation: RouteMutation<'_>,
         expected_revision: u64,
         confirmed: bool,
     ) -> Result<Value> {
-        if !matches!(target.channel_type, "T" | "S") {
-            anyhow::bail!("measurement routing channel type must be T or S");
-        }
+        let context = match mutation {
+            RouteMutation::Upsert { channel_type, .. } => {
+                if !matches!(channel_type, "T" | "S") {
+                    anyhow::bail!("measurement routing channel type must be T or S");
+                }
+                "Failed to upsert measurement routing"
+            },
+            RouteMutation::Delete => "Failed to delete measurement routing",
+            RouteMutation::SetEnabled(_) => "Failed to change measurement-routing state",
+        };
         self.send_mutation(
-            Method::PUT,
             format!("/api/instances/{instance_id}/measurements/{measurement_id}/routing"),
-            serde_json::json!({
-                "channel_id": target.channel_id,
-                "four_remote": target.channel_type,
-                "channel_point_id": target.channel_point_id,
-                "enabled": target.enabled,
-                "expected_revision": expected_revision,
-                "confirmed": true
-            }),
-            "Failed to upsert measurement routing",
+            mutation,
+            context,
             expected_revision,
             confirmed,
         )
         .await
     }
 
-    pub(crate) async fn delete_measurement_route(
-        &self,
-        instance_id: u32,
-        measurement_id: u32,
-        expected_revision: u64,
-        confirmed: bool,
-    ) -> Result<Value> {
-        self.send_mutation(
-            Method::DELETE,
-            format!("/api/instances/{instance_id}/measurements/{measurement_id}/routing"),
-            serde_json::json!({
-                "expected_revision": expected_revision,
-                "confirmed": true
-            }),
-            "Failed to delete measurement routing",
-            expected_revision,
-            confirmed,
-        )
-        .await
-    }
-
-    pub(crate) async fn set_measurement_route_enabled(
-        &self,
-        instance_id: u32,
-        measurement_id: u32,
-        enabled: bool,
-        expected_revision: u64,
-        confirmed: bool,
-    ) -> Result<Value> {
-        self.send_mutation(
-            Method::PATCH,
-            format!("/api/instances/{instance_id}/measurements/{measurement_id}/routing"),
-            serde_json::json!({
-                "enabled": enabled,
-                "expected_revision": expected_revision,
-                "confirmed": true
-            }),
-            "Failed to change measurement-routing state",
-            expected_revision,
-            confirmed,
-        )
-        .await
-    }
-
-    pub(crate) async fn upsert_action_route(
+    pub(crate) async fn mutate_action_route(
         &self,
         instance_id: u32,
         action_id: u32,
-        target: RoutingTarget<'_>,
+        mutation: RouteMutation<'_>,
         expected_revision: u64,
         confirmed: bool,
     ) -> Result<Value> {
-        if !matches!(target.channel_type, "C" | "A") {
-            anyhow::bail!("action routing channel type must be C or A");
-        }
+        let context = match mutation {
+            RouteMutation::Upsert { channel_type, .. } => {
+                if !matches!(channel_type, "C" | "A") {
+                    anyhow::bail!("action routing channel type must be C or A");
+                }
+                "Failed to upsert action routing"
+            },
+            RouteMutation::Delete => "Failed to delete action routing",
+            RouteMutation::SetEnabled(_) => "Failed to change action-routing state",
+        };
         self.send_mutation(
-            Method::PUT,
             format!("/api/instances/{instance_id}/actions/{action_id}/routing"),
-            serde_json::json!({
-                "channel_id": target.channel_id,
-                "four_remote": target.channel_type,
-                "channel_point_id": target.channel_point_id,
-                "enabled": target.enabled,
-                "expected_revision": expected_revision,
-                "confirmed": true
-            }),
-            "Failed to upsert action routing",
-            expected_revision,
-            confirmed,
-        )
-        .await
-    }
-
-    pub(crate) async fn delete_action_route(
-        &self,
-        instance_id: u32,
-        action_id: u32,
-        expected_revision: u64,
-        confirmed: bool,
-    ) -> Result<Value> {
-        self.send_mutation(
-            Method::DELETE,
-            format!("/api/instances/{instance_id}/actions/{action_id}/routing"),
-            serde_json::json!({
-                "expected_revision": expected_revision,
-                "confirmed": true
-            }),
-            "Failed to delete action routing",
-            expected_revision,
-            confirmed,
-        )
-        .await
-    }
-
-    pub(crate) async fn set_action_route_enabled(
-        &self,
-        instance_id: u32,
-        action_id: u32,
-        enabled: bool,
-        expected_revision: u64,
-        confirmed: bool,
-    ) -> Result<Value> {
-        self.send_mutation(
-            Method::PATCH,
-            format!("/api/instances/{instance_id}/actions/{action_id}/routing"),
-            serde_json::json!({
-                "enabled": enabled,
-                "expected_revision": expected_revision,
-                "confirmed": true
-            }),
-            "Failed to change action-routing state",
+            mutation,
+            context,
             expected_revision,
             confirmed,
         )
@@ -650,61 +450,87 @@ impl RoutingClient {
 
     async fn send_mutation(
         &self,
-        method: Method,
         path: String,
-        body: Value,
+        mutation: RouteMutation<'_>,
         error_context: &'static str,
         expected_revision: u64,
         confirmed: bool,
     ) -> Result<Value> {
-        self.require_routing_management_auth(expected_revision, confirmed)?;
+        let token = self.require_routing_management_auth(expected_revision, confirmed)?;
+        let mut body = serde_json::json!({
+            "expected_revision": expected_revision,
+            "confirmed": confirmed,
+        });
+        let method = match mutation {
+            RouteMutation::Upsert {
+                channel_id,
+                channel_type,
+                channel_point_id,
+                enabled,
+            } => {
+                body["channel_id"] = channel_id.into();
+                body["four_remote"] = channel_type.into();
+                body["channel_point_id"] = channel_point_id.into();
+                body["enabled"] = enabled.into();
+                Method::PUT
+            },
+            RouteMutation::SetEnabled(enabled) => {
+                body["enabled"] = enabled.into();
+                Method::PATCH
+            },
+            RouteMutation::Delete => Method::DELETE,
+        };
         let request = self
             .client
             .request(method, format!("{}{path}", self.base_url))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
+            .bearer_auth(token)
             .json(&body);
-        let response = self.apply_auth(request)?.send().await?;
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(crate::output::parse_error_body(error_context, response).await)
-        }
+        send_json(confirmed_request(request), error_context).await
     }
 
     fn require_routing_management_auth(
         &self,
         expected_revision: u64,
         confirmed: bool,
-    ) -> Result<()> {
+    ) -> Result<&str> {
         if expected_revision == 0 || expected_revision >= i64::MAX as u64 {
             anyhow::bail!("expected revision must be in 1..i64::MAX");
         }
         if !confirmed {
             anyhow::bail!("routing mutation requires explicit confirmation (--confirmed)");
         }
-        crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-        if self.access_token.is_none() {
-            anyhow::bail!(
-                "routing mutation requires AETHER_ACCESS_TOKEN from an authenticated Admin or Engineer session"
-            );
-        }
-        Ok(())
+        require_access_token(
+            &self.base_url,
+            self.access_token.as_deref(),
+            "routing mutation",
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionRoutingCommands, MeasurementRoutingCommands, RoutingClient, RoutingCommands,
-        RoutingTarget,
+        ActionRoutingCommands, MeasurementRoutingCommands, RouteMutation, RoutingClient,
+        RoutingCommands,
     };
+    use anyhow::Context;
     use clap::Parser;
     use wiremock::matchers::{body_json, header, header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    #[test]
+    fn routing_clients_preserve_the_supplied_base_url() -> anyhow::Result<()> {
+        let url = "http://localhost:6005/api/v1/automation/";
+        assert_eq!(RoutingClient::new(url)?.base_url, url);
+        assert_eq!(
+            RoutingClient::with_access_token(url, "test-token")?.base_url,
+            url
+        );
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn list_all_attaches_bearer_when_access_token_is_present() {
+    async fn list_all_attaches_bearer_when_access_token_is_present() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/routing"))
@@ -715,12 +541,13 @@ mod tests {
             .await;
 
         let client = RoutingClient::with_access_token(&server.uri(), "signed-access-token")
-            .expect("routing client");
-        client.list_all().await.expect("authenticated list");
+            .context("routing client")?;
+        client.list_all().await.context("authenticated list")?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_all_stays_unauthenticated_without_access_token() {
+    async fn list_all_stays_unauthenticated_without_access_token() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/routing"))
@@ -729,74 +556,84 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = RoutingClient {
-            client: reqwest::Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
-        client.list_all().await.expect("tokenless list");
+        let client = RoutingClient::from_token(&server.uri(), None)?;
+        client.list_all().await.context("tokenless list")?;
 
-        let requests = server.received_requests().await.expect("received requests");
+        let requests = server
+            .received_requests()
+            .await
+            .context("received requests")?;
         assert!(
             requests
                 .iter()
                 .all(|request| !request.headers.contains_key("authorization")),
             "tokenless reads must not carry an authorization header"
         );
+        Ok(())
     }
 
-    #[tokio::test]
-    async fn measurement_route_upsert_uses_the_governed_per_point_contract() {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/api/instances/7/measurements/2/routing"))
+    async fn expect_mutation(
+        server: &MockServer,
+        verb: &'static str,
+        endpoint: &str,
+        body: serde_json::Value,
+    ) {
+        Mock::given(method(verb))
+            .and(path(endpoint))
             .and(header("authorization", "Bearer signed-access-token"))
             .and(header("x-aether-confirmed", "true"))
             .and(header_exists("x-request-id"))
-            .and(body_json(serde_json::json!({
-                "channel_id": 3,
-                "four_remote": "T",
-                "channel_point_id": 5,
-                "enabled": true,
-                "expected_revision": 9,
-                "confirmed": true
-            })))
+            .and(body_json(body))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
             .expect(1)
-            .mount(&server)
+            .mount(server)
             .await;
+    }
 
-        let client = RoutingClient::with_access_token(&server.uri(), "signed-access-token")
-            .expect("routing client");
+    async fn expect_route_upsert<'a>(
+        server: &MockServer,
+        endpoint: &str,
+        code: &'a str,
+    ) -> RouteMutation<'a> {
+        expect_mutation(
+            server,
+            "PUT",
+            endpoint,
+            serde_json::json!({
+                "channel_id": 3, "four_remote": code, "channel_point_id": 5,
+                "enabled": true, "expected_revision": 9, "confirmed": true
+            }),
+        )
+        .await;
+        RouteMutation::Upsert {
+            channel_id: 3,
+            channel_type: code,
+            channel_point_id: 5,
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn measurement_route_upsert_uses_the_governed_per_point_contract() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        let target =
+            expect_route_upsert(&server, "/api/instances/7/measurements/2/routing", "T").await;
+        let client = RoutingClient::with_access_token(&server.uri(), "signed-access-token")?;
         client
-            .upsert_measurement_route(
-                7,
-                2,
-                RoutingTarget {
-                    channel_id: 3,
-                    channel_type: "T",
-                    channel_point_id: 5,
-                    enabled: true,
-                },
-                9,
-                true,
-            )
-            .await
-            .expect("governed measurement upsert");
+            .mutate_measurement_route(7, 2, target, 9, true)
+            .await?;
+        Ok(())
     }
 
     #[test]
-    fn bearer_writes_reject_remote_plaintext_before_token_access() {
-        let client = RoutingClient {
-            client: reqwest::Client::new(),
-            base_url: "http://192.0.2.10:6002".to_string(),
-            access_token: None,
-        };
+    fn bearer_writes_reject_remote_plaintext_before_token_access() -> anyhow::Result<()> {
+        let client = RoutingClient::from_token("http://192.0.2.10:6002", None)?;
 
         let error = client
             .require_routing_management_auth(9, true)
             .expect_err("remote plaintext must fail closed");
         assert!(error.to_string().contains("refusing to send"), "{error:#}");
+        Ok(())
     }
 
     #[derive(Parser)]
@@ -806,18 +643,11 @@ mod tests {
     }
 
     #[test]
-    fn action_subcommands_expose_explicit_confirmation() {
-        let cli = RoutingCli::try_parse_from([
-            "routing",
-            "action",
-            "disable",
-            "7",
-            "1",
-            "--expected-revision",
-            "9",
-            "--confirmed",
-        ])
-        .expect("governed action-routing CLI");
+    fn action_subcommands_expose_explicit_confirmation() -> anyhow::Result<()> {
+        let cli = RoutingCli::try_parse_from(
+            "routing action disable 7 1 --expected-revision 9 --confirmed".split_whitespace(),
+        )
+        .context("governed action-routing CLI")?;
 
         assert!(matches!(
             cli.command,
@@ -830,27 +660,13 @@ mod tests {
                 }
             }
         ));
+        Ok(())
     }
 
     #[test]
-    fn measurement_subcommands_require_revision_and_confirmation() {
-        let cli = RoutingCli::try_parse_from([
-            "routing",
-            "measurement",
-            "upsert",
-            "7",
-            "2",
-            "--channel-id",
-            "3",
-            "--channel-type",
-            "t",
-            "--channel-point-id",
-            "5",
-            "--expected-revision",
-            "9",
-            "--confirmed",
-        ])
-        .expect("governed measurement-routing CLI");
+    fn measurement_subcommands_require_revision_and_confirmation() -> anyhow::Result<()> {
+        let cli = RoutingCli::try_parse_from("routing measurement upsert 7 2 --channel-id 3 --channel-type t --channel-point-id 5 --expected-revision 9 --confirmed".split_whitespace())
+        .context("governed measurement-routing CLI")?;
 
         assert!(matches!(
             cli.command,
@@ -864,56 +680,52 @@ mod tests {
                 }
             }
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn action_route_upsert_uses_the_governed_http_contract() {
+    async fn action_route_upsert_uses_the_governed_http_contract() -> anyhow::Result<()> {
         let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/api/instances/7/actions/1/routing"))
-            .and(header("authorization", "Bearer signed-access-token"))
-            .and(header("x-aether-confirmed", "true"))
-            .and(header_exists("x-request-id"))
-            .and(body_json(serde_json::json!({
-                "channel_id": 3,
-                "four_remote": "A",
-                "channel_point_id": 5,
-                "enabled": true,
-                "expected_revision": 9,
-                "confirmed": true
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
+        let target = expect_route_upsert(&server, "/api/instances/7/actions/1/routing", "A").await;
+        let client = RoutingClient::with_access_token(&server.uri(), "signed-access-token")?;
+        client.mutate_action_route(7, 1, target, 9, true).await?;
+        Ok(())
+    }
 
-        let client = RoutingClient::with_access_token(&server.uri(), "signed-access-token")
-            .expect("routing client");
+    #[tokio::test]
+    async fn delete_and_patch_send_the_exact_revision_and_confirmation() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        let endpoint = "/api/instances/7/measurements/2/routing";
+        for (verb, body) in [
+            (
+                "DELETE",
+                serde_json::json!({"expected_revision": 10, "confirmed": true}),
+            ),
+            (
+                "PATCH",
+                serde_json::json!({"expected_revision": 9, "confirmed": true, "enabled": false}),
+            ),
+        ] {
+            expect_mutation(&server, verb, endpoint, body).await;
+        }
+        let client = RoutingClient::with_access_token(&server.uri(), "signed-access-token")?;
         client
-            .upsert_action_route(
-                7,
-                1,
-                RoutingTarget {
-                    channel_id: 3,
-                    channel_type: "A",
-                    channel_point_id: 5,
-                    enabled: true,
-                },
-                9,
-                true,
-            )
-            .await
-            .expect("governed upsert");
+            .mutate_measurement_route(7, 2, RouteMutation::SetEnabled(false), 9, true)
+            .await?;
+        client
+            .mutate_measurement_route(7, 2, RouteMutation::Delete, 10, true)
+            .await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn action_route_mutation_rejects_unconfirmed_before_http() {
+    async fn action_route_mutation_rejects_unconfirmed_before_http() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         let client = RoutingClient::with_access_token(&server.uri(), "signed-access-token")
-            .expect("routing client");
+            .context("routing client")?;
 
         let error = client
-            .delete_action_route(7, 1, 9, false)
+            .mutate_action_route(7, 1, RouteMutation::Delete, 9, false)
             .await
             .expect_err("unconfirmed routing mutation must fail");
         assert!(error.to_string().contains("explicit confirmation"));
@@ -921,9 +733,10 @@ mod tests {
             server
                 .received_requests()
                 .await
-                .expect("received requests")
+                .context("received requests")?
                 .is_empty()
         );
+        Ok(())
     }
 
     #[test]

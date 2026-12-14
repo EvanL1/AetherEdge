@@ -13,8 +13,8 @@ use aether_shm_bridge::{
     SlotSnapshot, SlotSource,
 };
 use aether_sqlite_topology::{
-    SqliteLiveTopologySnapshot, layouts_match, load_sqlite_live_topology, open_read_topology,
-    parse_point_kind,
+    LogicalPointRoutes, SqliteLiveTopologySnapshot, layouts_match, load_sqlite_live_topology,
+    open_read_topology, parse_point_kind,
 };
 use anyhow::Context;
 use arc_swap::ArcSwap;
@@ -23,65 +23,6 @@ use sqlx::SqlitePool;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::GatewayConfig;
-
-/// Instance point routing snapshot loaded from embedded configuration.
-#[derive(Debug, Clone, Default)]
-pub struct GatewayRouting {
-    measurements: HashMap<(u32, u32), PhysicalPointAddress>,
-    actions: HashMap<(u32, u32), PhysicalPointAddress>,
-}
-
-impl GatewayRouting {
-    /// Builds routing from `(instance_id, point_id, physical_target)` entries.
-    #[must_use]
-    pub fn from_entries(
-        measurements: impl IntoIterator<Item = (u32, u32, PhysicalPointAddress)>,
-        actions: impl IntoIterator<Item = (u32, u32, PhysicalPointAddress)>,
-    ) -> Self {
-        Self {
-            measurements: measurements
-                .into_iter()
-                .map(|(instance_id, point_id, target)| ((instance_id, point_id), target))
-                .collect(),
-            actions: actions
-                .into_iter()
-                .map(|(instance_id, point_id, target)| ((instance_id, point_id), target))
-                .collect(),
-        }
-    }
-
-    fn point(
-        &self,
-        instance_id: u32,
-        data_type: &str,
-        point_id: u32,
-    ) -> Option<PhysicalPointAddress> {
-        match data_type {
-            "M" => self.measurements.get(&(instance_id, point_id)).copied(),
-            "A" => self.actions.get(&(instance_id, point_id)).copied(),
-            _ => None,
-        }
-    }
-
-    fn points(
-        &self,
-        instance_id: u32,
-        data_type: &str,
-    ) -> impl Iterator<Item = (u32, PhysicalPointAddress)> + '_ {
-        let routes = match data_type {
-            "M" => Some(&self.measurements),
-            "A" => Some(&self.actions),
-            _ => None,
-        };
-        routes.into_iter().flat_map(move |routes| {
-            routes
-                .iter()
-                .filter_map(move |(&(owner_id, point_id), &target)| {
-                    (owner_id == instance_id).then_some((point_id, target))
-                })
-        })
-    }
-}
 
 /// Test-only empty health source.
 #[cfg(test)]
@@ -172,7 +113,8 @@ pub struct ShmGatewayValueSource {
 struct GatewayValueGeneration {
     slots: Arc<dyn SlotSource>,
     manifest: Arc<ChannelPointManifest>,
-    routing: Arc<GatewayRouting>,
+    measurements: LogicalPointRoutes,
+    actions: LogicalPointRoutes,
     channel_health: Arc<dyn ChannelHealthSource>,
     topology: Option<Arc<ShmReadTopologyGeneration>>,
     digest: u64,
@@ -185,7 +127,8 @@ impl ShmGatewayValueSource {
     pub fn new<S, H>(
         slots: Arc<S>,
         manifest: Arc<ChannelPointManifest>,
-        routing: Arc<GatewayRouting>,
+        measurements: LogicalPointRoutes,
+        actions: LogicalPointRoutes,
         channel_health: Arc<H>,
     ) -> Self
     where
@@ -196,7 +139,8 @@ impl ShmGatewayValueSource {
             current: ArcSwap::from_pointee(GatewayValueGeneration {
                 slots,
                 manifest,
-                routing,
+                measurements,
+                actions,
                 channel_health,
                 topology: None,
                 digest: 0,
@@ -213,44 +157,30 @@ impl ShmGatewayValueSource {
     ) -> PortResult<bool> {
         let snapshot = load_sqlite_live_topology(pool).await?;
         let current = self.current.load_full();
-        let physical_current = current
-            .topology
-            .as_ref()
-            .is_some_and(|topology| topology.validate_layouts().is_ok());
-        if current.digest == snapshot.digest() && physical_current {
-            return Ok(false);
-        }
-
-        let physical_layout_unchanged = current
-            .topology
-            .as_ref()
-            .is_some_and(|topology| layouts_match(topology, &snapshot));
-        let lazy_route_only = current.digest != snapshot.digest()
-            && current
-                .topology
-                .as_ref()
-                .is_some_and(|topology| topology.publication_epoch() == 0);
-        if physical_layout_unchanged && (physical_current || lazy_route_only) {
-            let topology = Arc::clone(current.topology.as_ref().ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Permanent,
-                    "validated API generation is missing its SHM topology",
-                )
-            })?);
-            let replacement = Arc::new(GatewayValueGeneration {
-                slots: Arc::clone(&current.slots),
-                manifest: Arc::clone(&current.manifest),
-                routing: gateway_routing(&snapshot),
-                channel_health: Arc::clone(&current.channel_health),
-                topology: Some(Arc::clone(&topology)),
-                digest: snapshot.digest(),
-            });
-            if physical_current {
-                topology.with_validated_authority(|| self.current.store(replacement))?;
-            } else {
-                self.current.store(replacement);
+        let digest = snapshot.digest();
+        if let Some(topology) = &current.topology {
+            let validated = topology.validate_layouts().is_ok();
+            if validated && digest == current.digest {
+                return Ok(false);
             }
-            return Ok(true);
+            // Before the first IO publication a route-only edit can still
+            // update subscriptions. A previously pinned reader must revalidate.
+            let lazy_edit = digest != current.digest && topology.publication_epoch() == 0;
+            if (validated || lazy_edit) && layouts_match(topology, &snapshot) {
+                let (_, _, measurements, actions) = snapshot.into_read_parts();
+                let next = Arc::new(GatewayValueGeneration::from_topology(
+                    Arc::clone(topology),
+                    measurements,
+                    actions,
+                    digest,
+                ));
+                if validated {
+                    topology.with_validated_authority(|| self.current.store(next))?;
+                } else {
+                    self.current.store(next);
+                }
+                return Ok(true);
+            }
         }
 
         let owned_config = config.clone();
@@ -265,13 +195,13 @@ impl ShmGatewayValueSource {
             )
         })??;
         let candidate = Arc::new(candidate);
-        let topology = Arc::clone(candidate.topology.as_ref().ok_or_else(|| {
+        let topology = candidate.topology.as_ref().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Permanent,
                 "production gateway generation has no physical topology",
             )
-        })?);
-        topology.with_validated_authority(|| self.current.store(candidate))?;
+        })?;
+        topology.with_validated_authority(|| self.current.store(Arc::clone(&candidate)))?;
         Ok(true)
     }
 
@@ -285,6 +215,23 @@ impl ShmGatewayValueSource {
 }
 
 impl GatewayValueGeneration {
+    fn from_topology(
+        topology: Arc<ShmReadTopologyGeneration>,
+        measurements: LogicalPointRoutes,
+        actions: LogicalPointRoutes,
+        digest: u64,
+    ) -> Self {
+        Self {
+            slots: topology.point_source().clone(),
+            manifest: Arc::clone(topology.point_manifest()),
+            measurements,
+            actions,
+            channel_health: topology.channel_health().clone(),
+            topology: Some(topology),
+            digest,
+        }
+    }
+
     fn read_point(&self, target: PhysicalPointAddress) -> PortResult<Option<SlotSnapshot>> {
         let Some(slot) = self.manifest.slot_for(target) else {
             return Ok(None);
@@ -302,6 +249,45 @@ impl GatewayValueGeneration {
             ));
         }
         Ok(Some(sample))
+    }
+
+    fn instance_routes(&self, data_type: &str) -> Option<&LogicalPointRoutes> {
+        match data_type {
+            "M" => Some(&self.measurements),
+            "A" => Some(&self.actions),
+            _ => None,
+        }
+    }
+
+    fn group_targets(
+        &self,
+        source: &str,
+        owner: u32,
+        data_type: &str,
+    ) -> PortResult<Option<Vec<(u32, PhysicalPointAddress)>>> {
+        match source {
+            "io" if data_type != "online" => self.channel_targets(owner, data_type).map(Some),
+            "inst" => Ok(self.instance_routes(data_type).map(|routes| {
+                routes
+                    .range((owner, 0)..=(owner, u32::MAX))
+                    .map(|(&(_, id), &target)| (id, target))
+                    .collect()
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    fn channel_sample(&self, id: u32) -> PortResult<Option<SlotSnapshot>> {
+        Ok(self
+            .channel_health
+            .read_channel(ChannelId::new(id))?
+            .map(|sample| {
+                SlotSnapshot::new(
+                    if sample.online() { 1.0 } else { 0.0 },
+                    sample.timestamp_ms(),
+                    PointQuality::Good,
+                )
+            }))
     }
 
     fn channel_targets(
@@ -347,7 +333,11 @@ impl GatewayValueGeneration {
                 point_id,
             ),
             "inst" => {
-                let Some(target) = self.routing.point(owner_id, data_type, point_id) else {
+                let Some(target) = self
+                    .instance_routes(data_type)
+                    .and_then(|routes| routes.get(&(owner_id, point_id)))
+                    .copied()
+                else {
                     return Ok(None);
                 };
                 target
@@ -387,32 +377,13 @@ impl GatewayValueSource for ShmGatewayValueSource {
         let owner_id = checked_u32(owner_id, "subscription owner id")?;
         if source == "io" && data_type == "online" {
             return Ok(generation
-                .channel_health
-                .read_channel(ChannelId::new(owner_id))?
-                .map(|sample| {
-                    BTreeMap::from([(
-                        owner_id.to_string(),
-                        SlotSnapshot::new(
-                            if sample.online() { 1.0 } else { 0.0 },
-                            sample.timestamp_ms(),
-                            aether_domain::PointQuality::Good,
-                        ),
-                    )])
-                })
+                .channel_sample(owner_id)?
+                .map(|sample| BTreeMap::from([(owner_id.to_string(), sample)]))
                 .unwrap_or_default());
         }
-
-        let targets = match source {
-            "io" => generation.channel_targets(owner_id, data_type)?,
-            "inst" if matches!(data_type, "M" | "A") => {
-                generation.routing.points(owner_id, data_type).collect()
-            },
-            _ => {
-                return Err(invalid_target(format!(
-                    "unsupported group {source}:{data_type}"
-                )));
-            },
-        };
+        let targets = generation
+            .group_targets(source, owner_id, data_type)?
+            .ok_or_else(|| invalid_target(format!("unsupported group {source}:{data_type}")))?;
         let mut values = BTreeMap::new();
         for (point_id, target) in targets {
             if let Some(sample) = generation.read_point(target)? {
@@ -428,16 +399,7 @@ impl GatewayValueSource for ShmGatewayValueSource {
             return Ok(None);
         };
         match target {
-            FormulaTarget::ChannelHealth(channel_id) => Ok(generation
-                .channel_health
-                .read_channel(ChannelId::new(channel_id))?
-                .map(|sample| {
-                    SlotSnapshot::new(
-                        if sample.online() { 1.0 } else { 0.0 },
-                        sample.timestamp_ms(),
-                        aether_domain::PointQuality::Good,
-                    )
-                })),
+            FormulaTarget::ChannelHealth(channel_id) => generation.channel_sample(channel_id),
             FormulaTarget::Main(target) => generation.read_point(target),
         }
     }
@@ -453,13 +415,8 @@ impl GatewayValueSource for ShmGatewayValueSource {
         for &owner_id in owner_ids {
             let owner_id = checked_u32(owner_id, "subscription owner id")?;
             for data_type in data_types {
-                let targets: Vec<_> = match source {
-                    "io" if data_type == "online" => Vec::new(),
-                    "io" => generation.channel_targets(owner_id, data_type)?,
-                    "inst" if matches!(data_type.as_str(), "M" | "A") => {
-                        generation.routing.points(owner_id, data_type).collect()
-                    },
-                    _ => continue,
+                let Some(targets) = generation.group_targets(source, owner_id, data_type)? else {
+                    continue;
                 };
                 for (_, target) in targets {
                     if let Some(slot) = generation.manifest.slot_for(target) {
@@ -490,13 +447,8 @@ impl GatewayValueSource for ShmGatewayValueSource {
         for &owner_id in owner_ids {
             let owner_id = checked_u32(owner_id, "subscription owner id")?;
             for data_type in data_types {
-                let targets: Vec<_> = match source {
-                    "io" if data_type == "online" => Vec::new(),
-                    "io" => generation.channel_targets(owner_id, data_type)?,
-                    "inst" if matches!(data_type.as_str(), "M" | "A") => {
-                        generation.routing.points(owner_id, data_type).collect()
-                    },
-                    _ => continue,
+                let Some(targets) = generation.group_targets(source, owner_id, data_type)? else {
+                    continue;
                 };
                 addresses.extend(targets.into_iter().map(|(_, target)| target));
             }
@@ -583,8 +535,7 @@ fn build_gateway_generation(
     validate_physical: bool,
 ) -> PortResult<GatewayValueGeneration> {
     let digest = snapshot.digest();
-    let routing = gateway_routing(&snapshot);
-    let (point_manifest, health_manifest, _, _) = snapshot.into_parts();
+    let (point_manifest, health_manifest, measurements, actions) = snapshot.into_read_parts();
     let topology = open_read_topology(
         Arc::new(point_manifest),
         Arc::new(health_manifest),
@@ -594,22 +545,11 @@ fn build_gateway_generation(
         Duration::from_millis(config.shm_identity_check_interval_ms),
         validate_physical,
     )?;
-    let slots: Arc<dyn SlotSource> = topology.point_source().clone();
-    let channel_health: Arc<dyn ChannelHealthSource> = topology.channel_health().clone();
-    Ok(GatewayValueGeneration {
-        slots,
-        manifest: Arc::clone(topology.point_manifest()),
-        routing,
-        channel_health,
-        topology: Some(topology),
+    Ok(GatewayValueGeneration::from_topology(
+        topology,
+        measurements,
+        actions,
         digest,
-    })
-}
-
-fn gateway_routing(snapshot: &SqliteLiveTopologySnapshot) -> Arc<GatewayRouting> {
-    Arc::new(GatewayRouting::from_entries(
-        snapshot.measurement_routes(),
-        snapshot.action_routes(),
     ))
 }
 
@@ -632,8 +572,9 @@ pub fn build_data_processing_live_state(
             anyhow::bail!("Data Processing live-state mapping targets a writable point");
         }
         let target = generation
-            .routing
-            .point(address.instance_id().get(), "M", address.point_id().get())
+            .measurements
+            .get(&(address.instance_id().get(), address.point_id().get()))
+            .copied()
             .with_context(|| format!("no enabled measurement route for {address:?}"))?;
         if target.kind() != address.kind() {
             anyhow::bail!("commissioned logical point kind does not match its physical route");
@@ -675,8 +616,9 @@ impl GatewayCommissionedLiveState {
             ));
         }
         let target = generation
-            .routing
-            .point(address.instance_id().get(), "M", address.point_id().get())
+            .measurements
+            .get(&(address.instance_id().get(), address.point_id().get()))
+            .copied()
             .ok_or_else(|| {
                 PortError::new(
                     PortErrorKind::NotFound,
@@ -786,7 +728,7 @@ mod tests {
     };
 
     use super::{
-        GatewayRouting, GatewayValueGeneration, GatewayValueSource, NoChannelHealth,
+        GatewayValueGeneration, GatewayValueSource, LogicalPointRoutes, NoChannelHealth,
         ShmGatewayValueSource, sample_age_ms,
     };
 
@@ -842,25 +784,22 @@ mod tests {
                 )
             })
             .collect();
-        let routing = GatewayRouting::from_entries(
-            [(
-                100,
-                5,
-                PhysicalPointAddress::from_raw_ids(10, PointKind::Telemetry, 1),
-            )],
-            [(
-                100,
-                8,
-                PhysicalPointAddress::from_raw_ids(10, PointKind::Action, 0),
-            )],
-        );
+        let measurements = LogicalPointRoutes::from([(
+            (100, 5),
+            PhysicalPointAddress::from_raw_ids(10, PointKind::Telemetry, 1),
+        )]);
+        let actions = LogicalPointRoutes::from([(
+            (100, 8),
+            PhysicalPointAddress::from_raw_ids(10, PointKind::Action, 0),
+        )]);
         ShmGatewayValueSource::new(
             Arc::new(StubSlots {
                 slot_count: manifest.slot_count(),
                 values,
             }),
             Arc::new(manifest),
-            Arc::new(routing),
+            measurements,
+            actions,
             Arc::new(NoChannelHealth),
         )
     }
@@ -927,6 +866,35 @@ mod tests {
     }
 
     #[test]
+    fn instance_subscriptions_use_the_same_routes_as_group_reads() -> PortResult<()> {
+        let source = source();
+        let types = ["M".into(), "A".into()];
+        let addresses = source.watched_addresses("inst", &[100], &types)?;
+        assert_eq!(
+            addresses,
+            HashSet::from([
+                PhysicalPointAddress::from_raw_ids(10, PointKind::Telemetry, 1),
+                PhysicalPointAddress::from_raw_ids(10, PointKind::Action, 0),
+            ])
+        );
+        // The first action slot starts on a new cache line after the three inputs.
+        assert_eq!(
+            source.watched_slots("inst", &[100], &types)?,
+            BTreeSet::from([1, 4])
+        );
+        assert_eq!(source.read_group("inst", 100, "A")?["8"].value(), 20.0);
+        assert!(source.read_group("inst", 101, "M")?.is_empty());
+        assert!(source.watched_slots("inst", &[101], &types)?.is_empty());
+        assert!(source.read_group("inst", 100, "T").is_err());
+        assert!(
+            source
+                .watched_addresses("inst", &[100], &["T".into()])?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn homepage_formula_resolves_to_its_event_slot() {
         let source = source();
         let slot = source
@@ -957,7 +925,8 @@ mod tests {
                 )]),
             }),
             Arc::new(old_manifest),
-            Arc::new(GatewayRouting::default()),
+            LogicalPointRoutes::new(),
+            LogicalPointRoutes::new(),
             Arc::new(NoChannelHealth),
         );
         let old_event = PointWatchEvent::new(10, PointKind::Telemetry, 0, 0)
@@ -981,7 +950,8 @@ mod tests {
                 )]),
             }),
             manifest: new_manifest,
-            routing: Arc::new(GatewayRouting::default()),
+            measurements: LogicalPointRoutes::new(),
+            actions: LogicalPointRoutes::new(),
             channel_health: Arc::new(NoChannelHealth),
             topology: None,
             digest: 1,

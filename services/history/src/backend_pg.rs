@@ -1,12 +1,9 @@
-/// Plain PostgreSQL storage backend.
-///
-/// Uses a regular `history` table with B-tree indexes. No TimescaleDB
-/// extension required. For deployments with TimescaleDB installed, prefer
-/// `backend_tsdb.rs` which converts the table to a hypertable.
+//! PostgreSQL history with optional TimescaleDB compression and chunk retention.
+use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::models::{
     DataPoint, DataStats, HistoryRangeQuery, HistoryRecord, SeriesPoint, SeriesResult, fmt_ts,
@@ -53,19 +50,54 @@ fn group_batch_rows(
 }
 
 pub struct PostgresBackend {
-    pub pool: PgPool,
+    pool: PgPool,
+    timescaledb: bool,
 }
 
 impl PostgresBackend {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: PgPool, backend: &str) -> Self {
+        Self {
+            pool,
+            timescaledb: backend == "timescaledb",
+        }
+    }
+
+    async fn init_timescaledb(&self) -> anyhow::Result<()> {
+        sqlx::query("SELECT create_hypertable('history', 'time', if_not_exists => TRUE)")
+            .execute(&self.pool)
+            .await
+            .context("create_hypertable failed")?;
+
+        sqlx::query(
+            "ALTER TABLE history SET (
+                timescaledb.compress,
+                timescaledb.compress_segmentby = 'series_key,point_id',
+                timescaledb.compress_orderby   = 'time DESC'
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .context("failed to enable history compression")?;
+
+        sqlx::query(
+            "SELECT add_compression_policy('history', INTERVAL '7 days', if_not_exists => TRUE)",
+        )
+        .execute(&self.pool)
+        .await
+        .context("failed to add compression policy")?;
+        info!("TimescaleDB compression policy set (compress after 7 days)");
+        Ok(())
     }
 }
 
 #[async_trait]
 impl StorageBackend for PostgresBackend {
     fn name(&self) -> &str {
-        "postgres"
+        if self.timescaledb {
+            "timescaledb"
+        } else {
+            "postgres"
+        }
     }
 
     async fn init_schema(&self) -> anyhow::Result<()> {
@@ -96,6 +128,11 @@ impl StorageBackend for PostgresBackend {
         .await?;
 
         info!("PostgreSQL backend schema initialized");
+        if self.timescaledb
+            && let Err(err) = self.init_timescaledb().await
+        {
+            warn!("Continuing without full TimescaleDB support: {err:#}");
+        }
         Ok(())
     }
 
@@ -300,6 +337,24 @@ impl StorageBackend for PostgresBackend {
 
     async fn cleanup_old_data(&self, older_than_days: i32) -> anyhow::Result<u64> {
         let cutoff = Utc::now() - Duration::days(older_than_days as i64);
+        if self.timescaledb {
+            // TimescaleDB reports chunks removed, while DELETE reports rows.
+            match sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM drop_chunks('history', $1::timestamptz)",
+            )
+            .bind(cutoff)
+            .fetch_one(&self.pool)
+            .await
+            {
+                Ok(chunks) => {
+                    info!(
+                        "TimescaleDB cleanup: dropped {chunks} chunk(s) older than {older_than_days} days"
+                    );
+                    return Ok(chunks as u64);
+                },
+                Err(err) => warn!("drop_chunks failed ({err}), falling back to row-level DELETE"),
+            }
+        }
         let result = sqlx::query("DELETE FROM history WHERE time < $1")
             .bind(cutoff)
             .execute(&self.pool)
@@ -325,8 +380,19 @@ impl StorageBackend for PostgresBackend {
 }
 
 #[cfg(test)]
-mod batch_grouping_tests {
+mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn postgres_variants_keep_their_configured_names() -> anyhow::Result<()> {
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/history")?;
+        let postgres = PostgresBackend::new(pool.clone(), "postgres");
+        let timescale = PostgresBackend::new(pool, "timescaledb");
+        assert_eq!(postgres.name(), "postgres");
+        assert_eq!(timescale.name(), "timescaledb");
+        Ok(())
+    }
 
     fn row(point_id: &str, value: f64) -> (DateTime<Utc>, String, String, Option<f64>) {
         (
@@ -439,7 +505,7 @@ mod postgres_integration_tests {
             .await
             .expect("connect to the test server");
 
-        let backend = PostgresBackend::new(pool);
+        let backend = PostgresBackend::new(pool, "postgres");
         backend.init_schema().await.expect("schema");
         backend
     }

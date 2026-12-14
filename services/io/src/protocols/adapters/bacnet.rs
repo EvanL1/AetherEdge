@@ -118,7 +118,7 @@ pub(crate) fn parse_point_mapping(
     mapping: &serde_json::Value,
     _point_type: PointType,
 ) -> Result<BacnetPointMapping> {
-    let mapping: BacnetPointMapping = serde_json::from_value(mapping.clone())
+    let mapping = BacnetPointMapping::deserialize(mapping)
         .map_err(|error| GatewayError::Config(format!("invalid BACnet mapping: {error}")))?;
     mapping.validate()?;
     Ok(mapping)
@@ -165,14 +165,13 @@ impl BacnetChannel {
         })
     }
 
-    /// Sends one confirmed request and waits for the reply that answers it.
-    ///
-    /// UDP carries no request/response pairing of its own, so a reply that
-    /// arrives after this channel gave up stays queued. Handing it to the next
-    /// caller desynchronised the channel permanently: every later read pulled
-    /// the previous point's reply, failed its invoke-ID check, and pushed the
-    /// mismatch one point further along. One timeout cost every later poll.
-    async fn transact(&self, invoke_id: u8, apdu: &[u8]) -> Result<Vec<u8>> {
+    /// Discard late UDP replies without extending this request's deadline.
+    async fn transact<T>(
+        &self,
+        invoke_id: u8,
+        apdu: &[u8],
+        decode: fn(&[u8], u8) -> Result<T>,
+    ) -> Result<T> {
         let socket = self.socket.as_ref().ok_or(GatewayError::NotConnected)?;
         let packet = encode_bvlc(apdu)?;
         let timeout_duration = Duration::from_millis(self.params.timeout_ms);
@@ -181,7 +180,7 @@ impl BacnetChannel {
             .map_err(|_| GatewayError::WriteTimeout)??;
 
         let deadline = tokio::time::Instant::now() + timeout_duration;
-        let mut response = vec![0_u8; MAX_DATAGRAM];
+        let mut response = [0_u8; MAX_DATAGRAM];
         loop {
             let length = tokio::time::timeout_at(deadline, socket.recv(&mut response))
                 .await
@@ -191,7 +190,7 @@ impl BacnetChannel {
             if let Ok(reply) = decode_bvlc_apdu(&response[..length])
                 && reply.get(1) == Some(&invoke_id)
             {
-                return Ok(reply.to_owned());
+                return decode(reply, invoke_id);
             }
             self.diagnostics
                 .record_error("discarded a BACnet datagram that answers no pending request");
@@ -199,10 +198,19 @@ impl BacnetChannel {
     }
 
     async fn read_point(&self, invoke_id: u8, point: &BacnetPointConfig) -> Result<Value> {
-        let request = encode_read_property(invoke_id, &point.mapping)?;
-        let response = self.transact(invoke_id, &request).await?;
-        let raw = decode_read_property_ack(&response, invoke_id)?;
+        let request = property_request(invoke_id, SERVICE_CONFIRMED_READ_PROPERTY, &point.mapping)?;
+        let raw = self
+            .transact(invoke_id, &request, decode_read_property_ack)
+            .await?;
         transform_value(raw, point)
+    }
+
+    async fn write_points(&mut self, kind: PointType, commands: &[(u32, f64)]) -> Result<usize> {
+        for &(id, value) in commands {
+            self.write_point(kind, id, value).await?;
+            self.diagnostics.inc_write();
+        }
+        Ok(commands.len())
     }
 
     async fn write_point(
@@ -218,13 +226,7 @@ impl BacnetChannel {
             .ok_or_else(|| GatewayError::PointNotFound(point_id.to_string()))?;
         let invoke_id = next_invoke_id(&mut self.invoke_id);
         let wire_value = match point_type {
-            PointType::Control => {
-                if point.reverse {
-                    f64::from(value == 0.0)
-                } else {
-                    value
-                }
-            },
+            PointType::Control if point.reverse => f64::from(value == 0.0),
             PointType::Adjustment => {
                 if point.scale == 0.0 {
                     return Err(GatewayError::Config(
@@ -236,8 +238,7 @@ impl BacnetChannel {
             _ => value,
         };
         let request = encode_write_property(invoke_id, &point.mapping, wire_value)?;
-        let response = self.transact(invoke_id, &request).await?;
-        decode_simple_ack(&response, invoke_id, SERVICE_CONFIRMED_WRITE_PROPERTY)
+        self.transact(invoke_id, &request, decode_simple_ack).await
     }
 }
 
@@ -295,9 +296,10 @@ impl HasMetadata for BacnetChannel {
 impl ChannelRuntime for BacnetChannel {
     async fn connect(&mut self) -> Result<()> {
         self.state = ConnectionState::Connecting;
+        let connection_error = |error: std::io::Error| GatewayError::Connection(error.to_string());
         let mut addresses = lookup_host((self.params.host.as_str(), self.params.port))
             .await
-            .map_err(|error| GatewayError::Connection(error.to_string()))?;
+            .map_err(connection_error)?;
         let remote = addresses.next().ok_or_else(|| {
             GatewayError::Connection("BACnet/IP host resolved to no addresses".to_owned())
         })?;
@@ -307,11 +309,8 @@ impl ChannelRuntime for BacnetChannel {
         };
         let socket = UdpSocket::bind(SocketAddr::new(local_ip, self.params.local_port))
             .await
-            .map_err(|error| GatewayError::Connection(error.to_string()))?;
-        socket
-            .connect(remote)
-            .await
-            .map_err(|error| GatewayError::Connection(error.to_string()))?;
+            .map_err(connection_error)?;
+        socket.connect(remote).await.map_err(connection_error)?;
         self.socket = Some(socket);
         self.state = ConnectionState::Connected;
         Ok(())
@@ -333,7 +332,7 @@ impl ChannelRuntime for BacnetChannel {
             );
         }
 
-        let mut batch = DataBatch::with_capacity(self.points.len());
+        let mut data = DataBatch::with_capacity(self.points.len());
         let mut failures = Vec::new();
         for point in self
             .points
@@ -343,42 +342,25 @@ impl ChannelRuntime for BacnetChannel {
             let invoke_id = next_invoke_id(&mut self.invoke_id);
             match self.read_point(invoke_id, point).await {
                 Ok(value) => {
-                    batch.add(DataPoint::new(point.point_id, point.point_type, value));
+                    data.add(DataPoint::new(point.point_id, point.point_type, value));
                     self.diagnostics.inc_read();
                 },
                 Err(error) => {
-                    self.diagnostics.record_error(error.to_string());
-                    failures.push(PointFailure::with_error(point.point_id, error.to_string()));
+                    let message = error.to_string();
+                    self.diagnostics.record_error(&message);
+                    failures.push(PointFailure::with_error(point.point_id, message));
                 },
             }
         }
-        if failures.is_empty() {
-            PollResult::success(batch)
-        } else {
-            PollResult::partial(batch, failures)
-        }
+        PollResult { data, failures }
     }
 
     async fn write_control(&mut self, commands: &[(u32, f64)]) -> Result<usize> {
-        let mut written = 0;
-        for &(point_id, value) in commands {
-            self.write_point(PointType::Control, point_id, value)
-                .await?;
-            self.diagnostics.inc_write();
-            written += 1;
-        }
-        Ok(written)
+        self.write_points(PointType::Control, commands).await
     }
 
     async fn write_adjustment(&mut self, adjustments: &[(u32, f64)]) -> Result<usize> {
-        let mut written = 0;
-        for &(point_id, value) in adjustments {
-            self.write_point(PointType::Adjustment, point_id, value)
-                .await?;
-            self.diagnostics.inc_write();
-            written += 1;
-        }
-        Ok(written)
+        self.write_points(PointType::Adjustment, adjustments).await
     }
 
     async fn diagnostics(&self) -> Result<Diagnostics> {
@@ -456,52 +438,38 @@ fn decode_bvlc_apdu(packet: &[u8]) -> Result<&[u8]> {
     }
 
     let control = packet[5];
-    let mut cursor = 6;
+    let mut rest = &packet[6..];
     if control & 0x20 != 0 {
-        skip_npdu_address(packet, &mut cursor)?;
-        cursor = cursor
-            .checked_add(1)
-            .ok_or_else(|| GatewayError::InvalidResponse("NPDU cursor overflow".to_owned()))?;
+        rest = skip_npdu_address(rest)?;
+        // Destination address is followed by the hop count.
+        rest = rest.get(1..).unwrap_or_default();
     }
     if control & 0x08 != 0 {
-        skip_npdu_address(packet, &mut cursor)?;
+        rest = skip_npdu_address(rest)?;
     }
     if control & 0x80 != 0 {
         return Err(GatewayError::InvalidResponse(
             "BACnet network-layer message is not an application response".to_owned(),
         ));
     }
-    packet
-        .get(cursor..)
-        .filter(|apdu| !apdu.is_empty())
-        .ok_or_else(|| GatewayError::InvalidResponse("missing BACnet APDU".to_owned()))
-}
-
-fn skip_npdu_address(packet: &[u8], cursor: &mut usize) -> Result<()> {
-    let length_index = cursor
-        .checked_add(2)
-        .ok_or_else(|| GatewayError::InvalidResponse("NPDU cursor overflow".to_owned()))?;
-    let length = usize::from(*packet.get(length_index).ok_or_else(|| {
-        GatewayError::InvalidResponse("truncated BACnet NPDU address".to_owned())
-    })?);
-    *cursor = length_index
-        .checked_add(1 + length)
-        .ok_or_else(|| GatewayError::InvalidResponse("NPDU cursor overflow".to_owned()))?;
-    if *cursor > packet.len() {
+    if rest.is_empty() {
         return Err(GatewayError::InvalidResponse(
-            "truncated BACnet NPDU address".to_owned(),
+            "missing BACnet APDU".to_owned(),
         ));
     }
-    Ok(())
+    Ok(rest)
 }
 
-fn object_identifier(mapping: &BacnetPointMapping) -> u32 {
-    (u32::from(mapping.object_type) << 22) | mapping.object_instance
+fn skip_npdu_address(input: &[u8]) -> Result<&[u8]> {
+    let truncated = || GatewayError::InvalidResponse("truncated BACnet NPDU address".to_owned());
+    let length = *input.get(2).ok_or_else(truncated)?;
+    input.get(3 + usize::from(length)..).ok_or_else(truncated)
 }
 
-fn encode_read_property(invoke_id: u8, mapping: &BacnetPointMapping) -> Result<Vec<u8>> {
-    let mut apdu = vec![0x00, 0x05, invoke_id, SERVICE_CONFIRMED_READ_PROPERTY, 0x0c];
-    apdu.extend_from_slice(&object_identifier(mapping).to_be_bytes());
+fn property_request(invoke_id: u8, service: u8, mapping: &BacnetPointMapping) -> Result<Vec<u8>> {
+    let mut apdu = vec![0x00, 0x05, invoke_id, service, 0x0c];
+    let object = (u32::from(mapping.object_type) << 22) | mapping.object_instance;
+    apdu.extend_from_slice(&object.to_be_bytes());
     encode_context_unsigned(1, mapping.property_id, &mut apdu)?;
     if let Some(array_index) = mapping.array_index {
         encode_context_unsigned(2, array_index, &mut apdu)?;
@@ -519,25 +487,12 @@ fn encode_write_property(
             "BACnet write value must be finite".to_owned(),
         ));
     }
-    let mut apdu = vec![
-        0x00,
-        0x05,
-        invoke_id,
-        SERVICE_CONFIRMED_WRITE_PROPERTY,
-        0x0c,
-    ];
-    apdu.extend_from_slice(&object_identifier(mapping).to_be_bytes());
-    encode_context_unsigned(1, mapping.property_id, &mut apdu)?;
-    if let Some(array_index) = mapping.array_index {
-        encode_context_unsigned(2, array_index, &mut apdu)?;
-    }
+    let mut apdu = property_request(invoke_id, SERVICE_CONFIRMED_WRITE_PROPERTY, mapping)?;
     apdu.push(0x3e);
     if matches!(mapping.object_type, 4 | 5) {
         apdu.extend_from_slice(&[0x91, u8::from(value != 0.0)]);
     } else {
-        // A BACnet Real is 32-bit, and an `as` cast saturates: a finite f64
-        // above f32::MAX narrows to +inf and would command the device with an
-        // infinity it never asked for. Refuse instead of writing one.
+        // A finite f64 can still narrow to an infinite BACnet Real.
         let real = value as f32;
         if !real.is_finite() {
             return Err(GatewayError::DataConversion(format!(
@@ -545,7 +500,7 @@ fn encode_write_property(
             )));
         }
         apdu.push(0x44);
-        apdu.extend_from_slice(&real.to_bits().to_be_bytes());
+        apdu.extend_from_slice(&real.to_be_bytes());
     }
     apdu.push(0x3f);
     if let Some(priority) = mapping.priority {
@@ -560,16 +515,10 @@ fn encode_context_unsigned(tag: u8, value: u32, output: &mut Vec<u8>) -> Result<
             "extended BACnet context tags are unsupported".to_owned(),
         ));
     }
-    let bytes = if value <= u32::from(u8::MAX) {
-        &value.to_be_bytes()[3..]
-    } else if value <= u32::from(u16::MAX) {
-        &value.to_be_bytes()[2..]
-    } else if value <= 0x00ff_ffff {
-        &value.to_be_bytes()[1..]
-    } else {
-        &value.to_be_bytes()[..]
-    };
-    output.push((tag << 4) | 0x08 | u8::try_from(bytes.len()).unwrap_or(4));
+    // Context integers use the shortest big-endian representation, including one byte for zero.
+    let width = 4 - (value.leading_zeros() / 8).min(3) as u8;
+    let bytes = &value.to_be_bytes()[4 - usize::from(width)..];
+    output.push((tag << 4) | 0x08 | width);
     output.extend_from_slice(bytes);
     Ok(())
 }
@@ -601,10 +550,7 @@ fn skip_context_element(body: &[u8], expected_tag: u8) -> Result<&[u8]> {
 
 fn decode_read_property_ack(apdu: &[u8], invoke_id: u8) -> Result<Value> {
     let body = parse_ack_header(apdu, invoke_id, SERVICE_CONFIRMED_READ_PROPERTY)?;
-    // Walk the structure instead of scanning for the 0x3e opening tag. Object
-    // instance 62 encodes as `00 00 00 3e`, and instance 0x3E1234 puts 0x3e in
-    // the first identifier byte, so a scan either fails on an ordinary object
-    // or decodes the wrong bytes and writes a bogus value into live state.
+    // The opening tag byte can occur inside an object ID. Walk the tags in order.
     let after_object = skip_context_element(body, 0)?;
     let after_property = skip_context_element(after_object, 1)?;
     let after_index = match after_property.first() {
@@ -619,13 +565,9 @@ fn decode_read_property_ack(apdu: &[u8], invoke_id: u8) -> Result<Value> {
     }
 }
 
-fn decode_simple_ack(apdu: &[u8], invoke_id: u8, service: u8) -> Result<()> {
+fn decode_simple_ack(apdu: &[u8], invoke_id: u8) -> Result<()> {
     match apdu {
-        [pdu, response_invoke, response_service, ..]
-            if pdu >> 4 == 0x02
-                && *response_invoke == invoke_id
-                && *response_service == service =>
-        {
+        [pdu, id, SERVICE_CONFIRMED_WRITE_PROPERTY, ..] if pdu >> 4 == 2 && *id == invoke_id => {
             Ok(())
         },
         _ => Err(decode_apdu_error(apdu, invoke_id)),
@@ -633,32 +575,26 @@ fn decode_simple_ack(apdu: &[u8], invoke_id: u8, service: u8) -> Result<()> {
 }
 
 fn parse_ack_header(apdu: &[u8], invoke_id: u8, service: u8) -> Result<&[u8]> {
-    if apdu.len() < 3 {
+    let &[pdu, id, _, ..] = apdu else {
         return Err(GatewayError::InvalidResponse(
             "truncated BACnet APDU".to_owned(),
         ));
-    }
-    if apdu[0] >> 4 != 0x03 {
+    };
+    if pdu >> 4 != 3 {
         return Err(decode_apdu_error(apdu, invoke_id));
     }
-    let segmented = apdu[0] & 0x08 != 0;
-    let (response_invoke, response_service, body_index) = if segmented {
-        if apdu.len() < 5 {
-            return Err(GatewayError::InvalidResponse(
-                "truncated segmented BACnet ComplexACK".to_owned(),
-            ));
-        }
-        (apdu[1], apdu[4], 5)
-    } else {
-        (apdu[1], apdu[2], 3)
+    let service_index = if pdu & 0x08 == 0 { 2 } else { 4 };
+    let Some(&reply_service) = apdu.get(service_index) else {
+        return Err(GatewayError::InvalidResponse(
+            "truncated segmented BACnet ComplexACK".to_owned(),
+        ));
     };
-    if response_invoke != invoke_id || response_service != service {
+    if id != invoke_id || reply_service != service {
         return Err(GatewayError::InvalidResponse(
             "BACnet response does not match request".to_owned(),
         ));
     }
-    apdu.get(body_index..)
-        .ok_or_else(|| GatewayError::InvalidResponse("missing BACnet ComplexACK body".to_owned()))
+    Ok(&apdu[service_index + 1..])
 }
 
 fn decode_apdu_error(apdu: &[u8], invoke_id: u8) -> GatewayError {
@@ -691,15 +627,13 @@ fn decode_application_value(input: &[u8]) -> Result<Value> {
     let data = input.get(1..1 + lvt).ok_or_else(|| {
         GatewayError::InvalidResponse("truncated BACnet application value".to_owned())
     })?;
-    match tag {
-        2 | 9 => decode_unsigned(data).map(Value::Integer),
-        3 => decode_signed(data).map(Value::Integer),
-        4 if data.len() == 4 => Ok(Value::Float(f64::from(f32::from_bits(u32::from_be_bytes(
-            [data[0], data[1], data[2], data[3]],
-        ))))),
-        5 if data.len() == 8 => Ok(Value::Float(f64::from_bits(u64::from_be_bytes([
-            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-        ])))),
+    match (tag, data) {
+        (2 | 9, _) => decode_unsigned(data).map(Value::Integer),
+        (3, _) => decode_signed(data).map(Value::Integer),
+        (4, &[a, b, c, d]) => Ok(Value::Float(f64::from(f32::from_be_bytes([a, b, c, d])))),
+        (5, &[a, b, c, d, e, f, g, h]) => {
+            Ok(Value::Float(f64::from_be_bytes([a, b, c, d, e, f, g, h])))
+        },
         _ => Err(GatewayError::Unsupported(format!(
             "BACnet application tag {tag} with length {} is not numeric",
             data.len()
@@ -759,216 +693,4 @@ fn transform_value(value: Value, point: &BacnetPointConfig) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_write_that_cannot_narrow_to_a_bacnet_real_is_refused() {
-        // A BACnet Real is 32-bit and an `as` cast saturates, so this value
-        // used to reach the device as +inf: a command nobody wrote.
-        assert!((1e300_f64 as f32).is_infinite());
-        let error = encode_write_property(1, &present_value(), 1e300).expect_err("must refuse");
-        assert!(
-            matches!(error, GatewayError::DataConversion(_)),
-            "unexpected error: {error:?}"
-        );
-        encode_write_property(1, &present_value(), 12.5).expect("an in-range write still encodes");
-    }
-
-    #[tokio::test]
-    async fn a_reply_to_an_abandoned_request_never_answers_the_next_one() {
-        // UDP pairs nothing. A reply that arrives after this channel gave up
-        // stays queued, and handing it to the next read desynchronised the
-        // channel for good: every later point failed on the previous point's
-        // reply.
-        fn complex_ack(invoke_id: u8) -> Vec<u8> {
-            let apdu = [
-                0x30, invoke_id, 0x0c, 0x0c, 0, 0, 0, 7, 0x19, 85, 0x3e, 0x44, 0x41, 0x48, 0, 0,
-                0x3f,
-            ];
-            encode_bvlc(&apdu).expect("ack")
-        }
-
-        let device = UdpSocket::bind("127.0.0.1:0").await.expect("device");
-        let address = device.local_addr().expect("address");
-        tokio::spawn(async move {
-            let mut request = vec![0_u8; MAX_DATAGRAM];
-            let (_, peer) = device.recv_from(&mut request).await.expect("request");
-            // Answer an invoke this channel is no longer waiting on, then the
-            // one it is. Both are already queued when the read looks.
-            device.send_to(&complex_ack(99), peer).await.expect("stale");
-            device.send_to(&complex_ack(1), peer).await.expect("reply");
-        });
-
-        let mut channel = BacnetChannel::new(
-            BacnetParamsConfig {
-                host: address.ip().to_string(),
-                port: address.port(),
-                timeout_ms: 2_000,
-                local_port: 0,
-            },
-            1,
-            vec![BacnetPointConfig {
-                point_id: 5,
-                point_type: PointType::Telemetry,
-                mapping: present_value(),
-                scale: 1.0,
-                offset: 0.0,
-                reverse: false,
-            }],
-        )
-        .expect("channel");
-        channel.connect().await.expect("connect");
-
-        let result = tokio::time::timeout(Duration::from_secs(5), channel.poll_once())
-            .await
-            .expect("poll must not hang");
-        assert!(
-            result.failures.is_empty(),
-            "failures: {:?}",
-            result.failures
-        );
-        assert_eq!(
-            result.data.iter().next().expect("point").value,
-            Value::Float(12.5)
-        );
-        assert!(
-            channel
-                .diagnostics
-                .last_error()
-                .is_some_and(|error| error.contains("answers no pending request")),
-            "the discarded datagram must be visible to an operator"
-        );
-    }
-
-    #[test]
-    fn point_projection_matches_the_shared_transform() {
-        // Every adapter has to agree with TransformConfig bit for bit; a fused
-        // multiply-add rounds once where the shared transform rounds twice, so
-        // the same point read through two adapters would not compare equal.
-        let point = BacnetPointConfig {
-            point_id: 1,
-            point_type: PointType::Telemetry,
-            mapping: present_value(),
-            scale: 0.1,
-            offset: -0.01,
-            reverse: false,
-        };
-        assert_ne!(
-            0.1_f64.mul_add(point.scale, point.offset),
-            TransformConfig::linear(point.scale, point.offset).apply(0.1),
-            "pick constants that actually distinguish the two formulas"
-        );
-        assert_eq!(
-            transform_value(Value::Float(0.1), &point).expect("value"),
-            Value::Float(TransformConfig::linear(point.scale, point.offset).apply(0.1))
-        );
-    }
-
-    fn present_value() -> BacnetPointMapping {
-        BacnetPointMapping {
-            object_type: 0,
-            object_instance: 7,
-            property_id: 85,
-            array_index: None,
-            priority: None,
-        }
-    }
-
-    #[test]
-    fn read_property_request_uses_bacnet_context_tags() {
-        let request = encode_read_property(9, &present_value()).expect("request");
-        assert_eq!(
-            request,
-            [0x00, 0x05, 0x09, 0x0c, 0x0c, 0, 0, 0, 7, 0x19, 85]
-        );
-    }
-
-    #[test]
-    fn complex_ack_decodes_real_present_value() {
-        let apdu = [
-            0x30, 9, 0x0c, 0x0c, 0, 0, 0, 7, 0x19, 85, 0x3e, 0x44, 0x41, 0x48, 0, 0, 0x3f,
-        ];
-        let value = decode_read_property_ack(&apdu, 9).expect("value");
-        assert_eq!(value, Value::Float(12.5));
-    }
-
-    #[test]
-    fn complex_ack_decodes_instances_whose_identifier_contains_the_opening_tag() {
-        // Scanning for the 0x3e opening tag collides with the object
-        // identifier that precedes it. Instance 62 encodes as `00 00 00 3e`,
-        // which made an ordinary read fail; instance 0x3E1234 puts 0x3e in the
-        // first identifier byte, which decoded the wrong bytes and produced a
-        // Bool that entered live state as a valid reading.
-        for instance in [62_u32, 0x003E_1234] {
-            let mut apdu = vec![0x30, 9, 0x0c, 0x0c];
-            apdu.extend_from_slice(&instance.to_be_bytes());
-            apdu.extend_from_slice(&[0x19, 85, 0x3e, 0x44, 0x41, 0x48, 0, 0, 0x3f]);
-            let value = decode_read_property_ack(&apdu, 9)
-                .unwrap_or_else(|error| panic!("instance {instance}: {error:?}"));
-            assert_eq!(value, Value::Float(12.5), "instance {instance}");
-        }
-    }
-
-    #[test]
-    fn complex_ack_with_array_index_decodes_the_property_value() {
-        let apdu = [
-            0x30, 9, 0x0c, 0x0c, 0, 0, 0, 62, 0x19, 85, 0x29, 3, 0x3e, 0x44, 0x41, 0x48, 0, 0, 0x3f,
-        ];
-        let value = decode_read_property_ack(&apdu, 9).expect("value");
-        assert_eq!(value, Value::Float(12.5));
-    }
-
-    #[test]
-    fn bvlc_parser_skips_source_address() {
-        let packet = [
-            0x81, 0x0a, 0, 16, 1, 0x08, 0, 1, 2, 10, 11, 0x30, 9, 0x0c, 0x3e, 0x10,
-        ];
-        assert_eq!(decode_bvlc_apdu(&packet).expect("APDU"), &packet[11..]);
-    }
-
-    #[test]
-    fn point_mapping_rejects_out_of_range_fields() {
-        assert!(
-            parse_point_mapping(
-                &serde_json::json!({
-                    "object_type": 1024,
-                    "object_instance": 1,
-                    "property_id": 85
-                }),
-                PointType::Telemetry
-            )
-            .is_err()
-        );
-        assert!(
-            parse_point_mapping(
-                &serde_json::json!({
-                    "object_type": 0,
-                    "object_instance": 1,
-                    "property_id": 85,
-                    "priority": 17
-                }),
-                PointType::Control
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn binary_output_write_uses_bacnet_enumerated_value() {
-        let mapping = BacnetPointMapping {
-            object_type: 4,
-            object_instance: 2,
-            property_id: 85,
-            array_index: None,
-            priority: Some(8),
-        };
-        let request = encode_write_property(1, &mapping, 1.0).expect("write request");
-        assert!(
-            request
-                .windows(4)
-                .any(|window| window == [0x3e, 0x91, 1, 0x3f])
-        );
-        assert!(request.ends_with(&[0x49, 8]));
-    }
-}
+mod tests;
