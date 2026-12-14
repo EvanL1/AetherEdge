@@ -1,75 +1,25 @@
 //! HTTP client for model management
 
+use crate::output::{send_checked, send_checked_json, send_json};
+use crate::transport_security::{confirmed_request, require_access_token};
 use anyhow::Result;
-use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub struct ModelClient {
-    client: Client,
-    base_url: String,
-    access_token: Option<String>,
-}
+crate::transport_security::service_client!(ModelClient);
 
 impl ModelClient {
-    pub fn new(base_url: &str) -> Result<Self> {
-        Ok(Self {
-            client: crate::gateway_client::client(base_url)?,
-            base_url: base_url.to_string(),
-            access_token: std::env::var("AETHER_ACCESS_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty() && value.trim() == value),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_access_token(base_url: &str, access_token: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.to_string(),
-            access_token: Some(access_token.to_string()),
-        })
-    }
-
-    fn apply_auth(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
-        match &self.access_token {
-            Some(token) => {
-                crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-                Ok(request.bearer_auth(token))
-            },
-            None => Ok(request),
-        }
-    }
-
     // Product operations
     pub async fn list_products(&self) -> Result<Value> {
         let request = self.client.get(format!("{}/api/products", self.base_url));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to get products: {}",
-                response.status()
-            ))
-        }
+        send_checked_json(self.apply_auth(request)?, "Failed to get products").await
     }
 
     pub async fn get_product(&self, name: &str) -> Result<Value> {
         let request = self
             .client
             .get(format!("{}/api/products/{}", self.base_url, name));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to get product: {}",
-                response.status()
-            ))
-        }
+        send_checked_json(self.apply_auth(request)?, "Failed to get product").await
     }
 
     // Instance operations
@@ -78,32 +28,14 @@ impl ModelClient {
         if let Some(product_name) = product {
             request = request.query(&[("product_name", product_name)]);
         }
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to get instances: {}",
-                response.status()
-            ))
-        }
+        send_checked_json(self.apply_auth(request)?, "Failed to get instances").await
     }
 
     pub async fn get_instance(&self, name: &str) -> Result<Value> {
         let request = self
             .client
             .get(format!("{}/api/instances/{}", self.base_url, name));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to get instance: {}",
-                response.status()
-            ))
-        }
+        send_checked_json(self.apply_auth(request)?, "Failed to get instance").await
     }
 
     /// Read current instance values from automation's authoritative SHM view.
@@ -119,12 +51,7 @@ impl ModelClient {
         if let Some(data_type) = data_type {
             request = request.query(&[("type", data_type)]);
         }
-        let response = self.apply_auth(request)?.send().await?;
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(crate::output::parse_error_body("Failed to get instance data", response).await)
-        }
+        send_json(self.apply_auth(request)?, "Failed to get instance data").await
     }
 
     #[allow(clippy::disallowed_methods)] // json! macro internally uses unwrap (safe for known valid JSON)
@@ -146,16 +73,8 @@ impl ModelClient {
                 "name": name,
                 "properties": props
             }));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to create instance: {}",
-                response.status()
-            ))
-        }
+        send_checked(self.apply_auth(request)?, "Failed to create instance").await?;
+        Ok(())
     }
 
     #[allow(clippy::disallowed_methods)] // json! macro internally uses unwrap (safe for known valid JSON)
@@ -167,16 +86,8 @@ impl ModelClient {
             .json(&serde_json::json!({
                 "properties": props
             }));
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to update instance: {}",
-                response.status()
-            ))
-        }
+        send_checked(self.apply_auth(request)?, "Failed to update instance").await?;
+        Ok(())
     }
 
     pub async fn delete_instance(&self, name: &str) -> Result<()> {
@@ -184,16 +95,8 @@ impl ModelClient {
             .client
             .delete(format!("{}/api/instances/{}", self.base_url, name))
             .header("x-aether-confirmed", "true");
-        let response = self.apply_auth(request)?.send().await?;
-
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to delete instance: {}",
-                response.status()
-            ))
-        }
+        send_checked(self.apply_auth(request)?, "Failed to delete instance").await?;
+        Ok(())
     }
 
     /// automation's `ActionRequest` takes a numeric point ID encoded as a string.
@@ -208,7 +111,7 @@ impl ModelClient {
         value: f64,
         confirmed: bool,
     ) -> Result<Value> {
-        self.require_device_control_auth(confirmed)?;
+        let token = self.require_device_control_auth(confirmed)?;
         let body = serde_json::json!({
             "point_id": point_id,
             "value": value,
@@ -220,29 +123,24 @@ impl ModelClient {
                 "{}/api/instances/{}/action",
                 self.base_url, instance_id
             ))
-            .header("x-request-id", uuid::Uuid::new_v4().to_string())
-            .header("x-aether-confirmed", "true")
+            .bearer_auth(token)
             .json(&body);
-        let resp = self.apply_auth(request)?.send().await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            Err(crate::output::parse_error_body("Failed to execute instance action", resp).await)
-        }
+        send_json(
+            confirmed_request(request),
+            "Failed to execute instance action",
+        )
+        .await
     }
 
-    fn require_device_control_auth(&self, confirmed: bool) -> Result<()> {
+    fn require_device_control_auth(&self, confirmed: bool) -> Result<&str> {
         if !confirmed {
             anyhow::bail!("device control requires explicit confirmation (--confirmed)");
         }
-        crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-        if self.access_token.is_none() {
-            anyhow::bail!(
-                "device control requires AETHER_ACCESS_TOKEN from an authenticated Admin or Engineer session"
-            );
-        }
-        Ok(())
+        require_access_token(
+            &self.base_url,
+            self.access_token.as_deref(),
+            "device control",
+        )
     }
 }
 
@@ -253,7 +151,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
-    async fn list_products_attaches_bearer_when_access_token_is_present() {
+    async fn list_products_attaches_bearer_when_access_token_is_present() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/products"))
@@ -263,12 +161,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = ModelClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client.list_products().await.unwrap();
+        let client = ModelClient::with_access_token(&server.uri(), "signed-access-token")?;
+        client.list_products().await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_products_stays_unauthenticated_without_access_token() {
+    async fn list_products_stays_unauthenticated_without_access_token() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/products"))
@@ -277,24 +176,24 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = ModelClient {
-            client: reqwest::Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
-        client.list_products().await.unwrap();
+        let client = ModelClient::from_token(&server.uri(), None)?;
+        client.list_products().await?;
 
-        let requests = server.received_requests().await.unwrap();
+        let requests = server
+            .received_requests()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("request recording disabled"))?;
         assert!(
             requests
                 .iter()
                 .all(|request| !request.headers.contains_key("authorization")),
             "tokenless reads must not carry an authorization header"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn instance_writes_send_the_gateway_confirmation_header() {
+    async fn instance_writes_send_the_gateway_confirmation_header() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/instances"))
@@ -318,38 +217,30 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = ModelClient {
-            client: reqwest::Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
+        let client = ModelClient::from_token(&server.uri(), None)?;
         client
             .create_instance("pump", "pump-1", std::collections::HashMap::new())
-            .await
-            .unwrap();
+            .await?;
         client
             .update_instance("pump-1", std::collections::HashMap::new())
-            .await
-            .unwrap();
-        client.delete_instance("pump-1").await.unwrap();
+            .await?;
+        client.delete_instance("pump-1").await?;
+        Ok(())
     }
 
     #[test]
-    fn bearer_writes_reject_remote_plaintext_before_token_access() {
-        let client = ModelClient {
-            client: reqwest::Client::new(),
-            base_url: "http://192.0.2.10:6002".to_string(),
-            access_token: None,
-        };
+    fn bearer_writes_reject_remote_plaintext_before_token_access() -> anyhow::Result<()> {
+        let client = ModelClient::from_token("http://192.0.2.10:6002", None)?;
 
         let error = client
             .require_device_control_auth(true)
             .expect_err("remote plaintext must fail closed");
         assert!(error.to_string().contains("refusing to send"), "{error:#}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn execute_action_posts_numeric_string_point_id() {
+    async fn execute_action_posts_numeric_string_point_id() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/instances/3/action"))
@@ -365,14 +256,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = ModelClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client.execute_action(3, "1", 4500.0, true).await.unwrap();
+        let client = ModelClient::with_access_token(&server.uri(), "signed-access-token")?;
+        client.execute_action(3, "1", 4500.0, true).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn execute_action_rejects_unconfirmed_before_http() {
+    async fn execute_action_rejects_unconfirmed_before_http() -> anyhow::Result<()> {
         let server = MockServer::start().await;
-        let client = ModelClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
+        let client = ModelClient::with_access_token(&server.uri(), "signed-access-token")?;
 
         let error = client
             .execute_action(3, "1", 4500.0, false)
@@ -381,18 +273,19 @@ mod tests {
 
         assert!(error.to_string().contains("explicit confirmation"));
         assert!(
-            server.received_requests().await.unwrap().is_empty(),
+            server
+                .received_requests()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("request recording disabled"))?
+                .is_empty(),
             "unconfirmed command must not make an HTTP request"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn execute_action_fails_before_http_without_access_token() {
-        let client = ModelClient {
-            client: reqwest::Client::new(),
-            base_url: "http://127.0.0.1:1".to_string(),
-            access_token: None,
-        };
+    async fn execute_action_fails_before_http_without_access_token() -> anyhow::Result<()> {
+        let client = ModelClient::from_token("http://127.0.0.1:1", None)?;
 
         let error = client
             .execute_action(3, "1", 4500.0, true)
@@ -400,10 +293,11 @@ mod tests {
             .expect_err("missing token must fail closed");
 
         assert!(error.to_string().contains("AETHER_ACCESS_TOKEN"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn execute_action_surfaces_automation_typed_error() {
+    async fn execute_action_surfaces_automation_typed_error() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/instances/3/action"))
@@ -414,7 +308,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = ModelClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
+        let client = ModelClient::with_access_token(&server.uri(), "signed-access-token")?;
         let err = client
             .execute_action(3, "1", 1.0, true)
             .await
@@ -422,10 +316,11 @@ mod tests {
             .to_string();
 
         assert!(err.contains("channel 1001 offline"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn instance_data_reads_the_shm_backed_api() {
+    async fn instance_data_reads_the_shm_backed_api() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/instances/3/data"))
@@ -438,15 +333,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = ModelClient {
-            client: reqwest::Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
-        let data = client
-            .get_instance_data(3, Some("measurement"))
-            .await
-            .unwrap();
+        let client = ModelClient::from_token(&server.uri(), None)?;
+        let data = client.get_instance_data(3, Some("measurement")).await?;
         assert_eq!(data["data"]["101"]["value"], 650.5);
+        Ok(())
     }
 }

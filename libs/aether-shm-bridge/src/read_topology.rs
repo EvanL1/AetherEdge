@@ -40,18 +40,9 @@ impl std::fmt::Debug for ShmReadTopologyGeneration {
             .field("point_slot_count", &self.point_manifest.slot_count())
             .field("health_layout_hash", &self.health_manifest.layout_hash())
             .field("health_slot_count", &self.health_manifest.slot_count())
-            .field(
-                "publication_epoch",
-                &self.publication_epoch.load(Ordering::Acquire),
-            )
-            .field(
-                "point_writer_generation",
-                &self.point_writer_generation.load(Ordering::Acquire),
-            )
-            .field(
-                "health_writer_generation",
-                &self.health_writer_generation.load(Ordering::Acquire),
-            )
+            .field("publication_epoch", &self.publication_epoch())
+            .field("point_writer_generation", &self.point_writer_generation())
+            .field("health_writer_generation", &self.health_writer_generation())
             .finish()
     }
 }
@@ -114,8 +105,7 @@ impl ShmReadTopologyGeneration {
     ) -> PortResult<Self> {
         let generation =
             Self::new_lazy(point_config, health_config, point_manifest, health_manifest)?;
-        let publication = generation.validate_current_publication()?;
-        generation.pin_publication(publication)?;
+        generation.validate_layouts()?;
         Ok(generation)
     }
 
@@ -134,9 +124,9 @@ impl ShmReadTopologyGeneration {
         let (_first, _second) = acquire_authority_pair(&self.point_path, &self.health_path)?;
         let observed = self.validate_locked_publication()?;
         let observed_epoch = observed.publication_epoch();
-        let pinned_epoch = self.publication_epoch.load(Ordering::Acquire);
-        let pinned_point_writer = self.point_writer_generation.load(Ordering::Acquire);
-        let pinned_health_writer = self.health_writer_generation.load(Ordering::Acquire);
+        let pinned_epoch = self.publication_epoch();
+        let pinned_point_writer = self.point_writer_generation();
+        let pinned_health_writer = self.health_writer_generation();
         if pinned_epoch != 0
             && (observed_epoch != pinned_epoch
                 || observed.point_writer_generation() != pinned_point_writer
@@ -155,12 +145,6 @@ impl ShmReadTopologyGeneration {
         }
         self.pin_publication(observed)?;
         Ok(publish())
-    }
-
-    fn validate_current_publication(&self) -> PortResult<TopologyPublicationCommit> {
-        let _topology = acquire_topology_authority(&self.point_path)?;
-        let (_first, _second) = acquire_authority_pair(&self.point_path, &self.health_path)?;
-        self.validate_locked_publication()
     }
 
     fn validate_locked_publication(&self) -> PortResult<TopologyPublicationCommit> {

@@ -400,19 +400,8 @@ async fn connect_postgres_backend(
         .await
         .map_err(|e| anyhow::anyhow!("Failed to connect to database '{}': {}", target_db, e))?;
 
-    let storage: Arc<dyn StorageBackend> = match backend {
-        "timescaledb" => {
-            let b = Arc::new(crate::backend_tsdb::TimescaleDbBackend::new(pg_pool));
-            b.init_schema().await?;
-            b
-        },
-        _ => {
-            let b = Arc::new(crate::backend_pg::PostgresBackend::new(pg_pool));
-            b.init_schema().await?;
-            b
-        },
-    };
-
+    let storage = Arc::new(crate::backend_pg::PostgresBackend::new(pg_pool, backend));
+    storage.init_schema().await?;
     Ok(storage)
 }
 

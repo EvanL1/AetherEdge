@@ -138,6 +138,17 @@ impl ModbusChannel {
 // ============================================================================
 
 impl ModbusChannel {
+    fn read_timeout_metadata() -> ParameterMetadata {
+        ParameterMetadata::optional(
+            "read_timeout_ms",
+            "Read Timeout (ms)",
+            "Read operation timeout in milliseconds (1-86400000)",
+            ParameterType::Integer,
+            serde_json::json!(3000),
+        )
+        .with_integer_range(1, 86_400_000)
+    }
+
     /// Exact commissioning metadata for the TCP transport.
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn tcp_metadata() -> DriverMetadata {
@@ -167,14 +178,7 @@ impl ModbusChannel {
                     ParameterType::Integer,
                 )
                 .with_integer_range(1, u64::from(u16::MAX)),
-                ParameterMetadata::optional(
-                    "read_timeout_ms",
-                    "Read Timeout (ms)",
-                    "Read operation timeout in milliseconds (1-86400000)",
-                    ParameterType::Integer,
-                    serde_json::json!(3000),
-                )
-                .with_integer_range(1, 86_400_000),
+                Self::read_timeout_metadata(),
             ],
         }
     }
@@ -208,14 +212,7 @@ impl ModbusChannel {
                     ParameterType::Integer,
                 )
                 .with_integer_range(1, u64::from(u32::MAX)),
-                ParameterMetadata::optional(
-                    "read_timeout_ms",
-                    "Read Timeout (ms)",
-                    "Read operation timeout in milliseconds (1-86400000)",
-                    ParameterType::Integer,
-                    serde_json::json!(3000),
-                )
-                .with_integer_range(1, 86_400_000),
+                Self::read_timeout_metadata(),
             ],
         }
     }
@@ -295,229 +292,71 @@ impl ModbusChannel {
 // Write helpers
 // ============================================================================
 
-/// Write a single encoded value to a Modbus register.
-///
-/// Uses FC06 for single-register formats, FC10 for multi-register.
-async fn write_single_value(
+async fn write_point(
     client: &mut ModbusClientWrapper,
-    addr: &ModbusAddress,
-    raw_value: f64,
+    point: &PointConfig<ModbusAddress>,
+    value: f64,
 ) -> std::result::Result<(), String> {
-    let regs = encode_value(raw_value, addr.format, addr.byte_order).map_err(|e| {
-        format!(
-            "Encode error for slave {} reg {}: {}",
-            addr.slave_id, addr.register, e
-        )
-    })?;
-
-    write_registers(client, addr.slave_id, addr.register, &regs)
-        .await
-        .map_err(|e| format!("Write slave {} reg {}: {}", addr.slave_id, addr.register, e))
-}
-
-/// FC06 for single register, FC10 for multiple registers.
-async fn write_registers(
-    client: &mut ModbusClientWrapper,
-    slave_id: u8,
-    address: u16,
-    regs: &[u16],
-) -> voltage_modbus::ModbusResult<()> {
-    if regs.len() == 1 {
-        client.write_06(slave_id, address, regs[0]).await
-    } else {
-        client.write_10(slave_id, address, regs).await
-    }
-}
-
-// ============================================================================
-// Value encoding/transform helpers
-// ============================================================================
-
-/// Encode a Value to Modbus registers.
-fn encode_value(
-    value: f64,
-    format: crate::protocols::core::point::DataFormat,
-    byte_order: crate::protocols::core::point::ByteOrder,
-) -> Result<Vec<u16>> {
     use crate::protocols::codec::byte_order::encode_registers;
-    encode_registers(&Value::Float(value), format, byte_order)
-}
 
-/// Reverse transform to get raw value.
-fn reverse_transform(
-    value: f64,
-    transform: &crate::protocols::core::point::TransformConfig,
-) -> Result<f64> {
-    transform.reverse_apply(value)
-}
+    let addr = &point.address;
+    let (slave, reg) = (addr.slave_id, addr.register);
+    if point.point_type == PointType::Control {
+        let on = point.transform.apply_bool(value != 0.0);
+        return match addr.function_code {
+            5 => client.write_05(slave, reg, on).await,
+            6 => client.write_06(slave, reg, u16::from(on)).await,
+            16 => client.write_10(slave, reg, &[u16::from(on)]).await,
+            fc => return Err(format!("Unsupported function code {fc} for control")),
+        }
+        .map_err(|e| format!("Control write slave {slave} reg {reg}: {e}"));
+    }
 
-// ============================================================================
-// ChannelRuntime implementation
-// ============================================================================
+    let raw = point
+        .transform
+        .reverse_apply(value)
+        .map_err(|e| e.to_string())?;
+    let regs = encode_registers(&Value::Float(raw), addr.format, addr.byte_order)
+        .map_err(|e| format!("Encode error for slave {slave} reg {reg}: {e}"))?;
+    if let [single] = regs.as_slice() {
+        client.write_06(slave, reg, *single).await
+    } else {
+        client.write_10(slave, reg, &regs).await
+    }
+    .map_err(|e| format!("Write slave {slave} reg {reg}: {e}"))
+}
 
 impl ModbusChannel {
-    async fn write_adjustment(&mut self, adjustments: &[AdjustmentCommand]) -> Result<WriteResult> {
-        let start_time = std::time::Instant::now();
-        let mut success_count = 0;
-        let mut failures: Vec<(u32, String)> = Vec::with_capacity(adjustments.len());
-
-        let client = match self.client.as_mut() {
-            Some(c) => c,
-            None => {
-                let err = GatewayError::NotConnected;
-                self.log_context
-                    .log_adjustment_write(
-                        adjustments,
-                        Err(err.to_string()),
-                        start_time.elapsed().as_millis() as u64,
-                    )
-                    .await;
-                return Err(err);
-            },
-        };
-
-        for adj in adjustments {
-            let point = match self
+    async fn write_points(
+        &mut self,
+        kind: PointType,
+        commands: &[(u32, f64)],
+    ) -> Result<WriteResult> {
+        let client = self.client.as_mut().ok_or(GatewayError::NotConnected)?;
+        let mut failures = Vec::new();
+        for &(id, value) in commands {
+            let Some(point) = self
                 .config
                 .points
                 .iter()
-                .find(|p| p.id == adj.id && p.point_type == PointType::Adjustment)
-            {
-                Some(p) => p,
-                None => {
-                    failures.push((adj.id, "Point not found".into()));
-                    continue;
-                },
+                .find(|p| p.id == id && p.point_type == kind)
+            else {
+                failures.push((id, "Point not found".into()));
+                continue;
             };
-
-            let modbus_addr = &point.address;
-
-            let raw_value = match reverse_transform(adj.value, &point.transform) {
-                Ok(v) => v,
-                Err(e) => {
-                    failures.push((adj.id, e.to_string()));
-                    continue;
-                },
-            };
-
-            match write_single_value(client, modbus_addr, raw_value).await {
-                Ok(_) => success_count += 1,
-                Err(msg) => failures.push((adj.id, msg)),
+            if let Err(error) = write_point(client, point, value).await {
+                failures.push((id, error));
             }
         }
-
+        let success_count = commands.len() - failures.len();
         self.diagnostics.add_write(success_count as u64);
-        let error_count = failures.len();
-        if error_count > 0 {
-            self.diagnostics.add_error(error_count as u64);
+        if !failures.is_empty() {
+            self.diagnostics.add_error(failures.len() as u64);
         }
-
-        let duration_ms = start_time.elapsed().as_millis() as u64;
-        let result = WriteResult {
+        Ok(WriteResult {
             success_count,
             failures,
-        };
-
-        self.log_context
-            .log_adjustment_write(adjustments, Ok(&result), duration_ms)
-            .await;
-
-        Ok(result)
-    }
-    async fn write_control(&mut self, commands: &[ControlCommand]) -> Result<WriteResult> {
-        let start_time = std::time::Instant::now();
-        let mut success_count = 0;
-        let mut failures: Vec<(u32, String)> = Vec::with_capacity(commands.len());
-
-        let client = match self.client.as_mut() {
-            Some(c) => c,
-            None => {
-                let err = GatewayError::NotConnected;
-                self.log_context
-                    .log_control_write(
-                        commands,
-                        Err(err.to_string()),
-                        start_time.elapsed().as_millis() as u64,
-                    )
-                    .await;
-                return Err(err);
-            },
-        };
-
-        for cmd in commands {
-            let point = match self
-                .config
-                .points
-                .iter()
-                .find(|p| p.id == cmd.id && p.point_type == PointType::Control)
-            {
-                Some(p) => p,
-                None => {
-                    failures.push((cmd.id, "Point not found".into()));
-                    continue;
-                },
-            };
-
-            let modbus_addr = &point.address;
-
-            let value = point.transform.apply_bool(cmd.value);
-
-            let result = match modbus_addr.function_code {
-                5 => {
-                    client
-                        .write_05(modbus_addr.slave_id, modbus_addr.register, value)
-                        .await
-                },
-                6 => {
-                    let reg_value = if value { 1u16 } else { 0u16 };
-                    client
-                        .write_06(modbus_addr.slave_id, modbus_addr.register, reg_value)
-                        .await
-                },
-                16 => {
-                    let reg_value = if value { 1u16 } else { 0u16 };
-                    client
-                        .write_10(modbus_addr.slave_id, modbus_addr.register, &[reg_value])
-                        .await
-                },
-                fc => {
-                    failures.push((
-                        cmd.id,
-                        format!("Unsupported function code {} for control", fc),
-                    ));
-                    continue;
-                },
-            };
-
-            match result {
-                Ok(_) => success_count += 1,
-                Err(e) => failures.push((
-                    cmd.id,
-                    format!(
-                        "Control write slave {} reg {}: {}",
-                        modbus_addr.slave_id, modbus_addr.register, e
-                    ),
-                )),
-            }
-        }
-
-        self.diagnostics.add_write(success_count as u64);
-        let error_count = failures.len();
-        if error_count > 0 {
-            self.diagnostics.add_error(error_count as u64);
-        }
-
-        let duration_ms = start_time.elapsed().as_millis() as u64;
-        let result = WriteResult {
-            success_count,
-            failures,
-        };
-
-        self.log_context
-            .log_control_write(commands, Ok(&result), duration_ms)
-            .await;
-
-        Ok(result)
+        })
     }
 }
 
@@ -703,21 +542,39 @@ impl ChannelRuntime for ModbusChannel {
     }
 
     async fn write_control(&mut self, commands: &[(u32, f64)]) -> Result<usize> {
-        let cmds: Vec<_> = commands
+        let start = std::time::Instant::now();
+        let result = self.write_points(PointType::Control, commands).await;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let entries: Vec<_> = commands
             .iter()
-            .map(|(id, value)| ControlCommand::latching(*id, *value != 0.0))
+            .map(|&(id, value)| ControlCommand::latching(id, value != 0.0))
             .collect();
-        let result = Self::write_control(self, &cmds).await?;
-        Ok(result.success_count)
+        self.log_context
+            .log_control_write(
+                &entries,
+                result.as_ref().map_err(ToString::to_string),
+                duration_ms,
+            )
+            .await;
+        Ok(result?.success_count)
     }
 
-    async fn write_adjustment(&mut self, adjustments: &[(u32, f64)]) -> Result<usize> {
-        let adjs: Vec<_> = adjustments
+    async fn write_adjustment(&mut self, commands: &[(u32, f64)]) -> Result<usize> {
+        let start = std::time::Instant::now();
+        let result = self.write_points(PointType::Adjustment, commands).await;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let entries: Vec<_> = commands
             .iter()
-            .map(|(id, value)| AdjustmentCommand::new(*id, *value))
+            .map(|&(id, value)| AdjustmentCommand::new(id, value))
             .collect();
-        let result = Self::write_adjustment(self, &adjs).await?;
-        Ok(result.success_count)
+        self.log_context
+            .log_adjustment_write(
+                &entries,
+                result.as_ref().map_err(ToString::to_string),
+                duration_ms,
+            )
+            .await;
+        Ok(result?.success_count)
     }
 
     async fn diagnostics(&self) -> Result<Diagnostics> {
@@ -741,25 +598,12 @@ impl ChannelRuntime for ModbusChannel {
         self.state
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn set_log_handler(&mut self, handler: Arc<dyn ChannelLogHandler>) {
-        if let Some(ctx) = Arc::get_mut(&mut self.log_context) {
-            ctx.set_handler(handler);
-        } else {
-            let mut new_ctx = (*self.log_context).clone();
-            new_ctx.set_handler(handler);
-            self.log_context = Arc::new(new_ctx);
-        }
+        Arc::make_mut(&mut self.log_context).set_handler(handler);
     }
 
     fn set_log_config(&mut self, config: ChannelLogConfig) {
-        if let Some(ctx) = Arc::get_mut(&mut self.log_context) {
-            ctx.set_config(config);
-        } else {
-            let mut new_ctx = (*self.log_context).clone();
-            new_ctx.set_config(config);
-            self.log_context = Arc::new(new_ctx);
-        }
+        Arc::make_mut(&mut self.log_context).set_config(config);
     }
 }
 
@@ -851,5 +695,65 @@ mod tests {
 
         let channel = ModbusChannel::new(config, 1);
         assert_eq!(channel.name(), "Modbus RTU");
+    }
+
+    #[tokio::test]
+    async fn disconnected_writes_keep_protocol_specific_results_and_counters() -> Result<()> {
+        let mut channel = ModbusChannel::new(ModbusChannelConfig::tcp("127.0.0.1:502"), 1);
+        assert!(matches!(
+            ChannelRuntime::write_control(&mut channel, &[(1, 1.0)]).await,
+            Err(GatewayError::NotConnected)
+        ));
+        assert!(matches!(
+            ChannelRuntime::write_adjustment(&mut channel, &[(2, 3.5)]).await,
+            Err(GatewayError::NotConnected)
+        ));
+        let stats = channel.diagnostics().await?;
+        assert_eq!((stats.write_count, stats.error_count), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_writes_preserve_function_codes_transforms_and_failure_counts() -> Result<()> {
+        use crate::protocols::adapters::modbus_mock::MockModbusServer;
+        use crate::protocols::core::point::{DataFormat, TransformConfig};
+
+        let server = MockModbusServer::start_on_random_port().await?;
+        let register = |reg| ModbusAddress::holding_register(1, reg, DataFormat::UInt16);
+        let control = |id, function_code| {
+            PointConfig::control(
+                id,
+                ModbusAddress {
+                    function_code,
+                    ..register(id as u16)
+                },
+            )
+        };
+        let config = ModbusChannelConfig::tcp(server.address()).with_points(vec![
+            control(1, 5).with_transform(TransformConfig {
+                reverse: true,
+                ..Default::default()
+            }),
+            control(2, 6),
+            control(3, 16),
+            control(4, 3),
+            PointConfig::adjustment(1, register(10))
+                .with_transform(TransformConfig::linear(2.0, 1.0)),
+            PointConfig::adjustment(5, register(11))
+                .with_transform(TransformConfig::linear(0.0, 0.0)),
+        ]);
+        let mut channel = ModbusChannel::new(config, 1);
+        channel.connect().await?;
+        let commands = [(1, 0.0), (99, 1.0), (2, -2.0), (4, 1.0), (3, 1.0)];
+        assert_eq!(channel.write_control(&commands).await?, 3);
+        assert_eq!(channel.write_adjustment(&[(5, 1.0), (1, 9.0)]).await?, 1);
+        assert_eq!(server.get_coil(1), Some(true));
+        assert_eq!(server.get_register(2), Some(1));
+        assert_eq!(server.get_register(3), Some(1));
+        assert_eq!(server.get_register(10), Some(4));
+        assert_eq!(server.request_count(), 4);
+        let stats = channel.diagnostics().await?;
+        assert_eq!((stats.write_count, stats.error_count), (4, 3));
+        channel.disconnect().await
     }
 }

@@ -182,24 +182,16 @@ pub async fn install_channel_revision_guards(pool: &SqlitePool) -> Result<()> {
             .execute(pool)
             .await?;
     }
-    sqlx::query(CHANNEL_REVISION_UPDATE_GUARD_TRIGGER)
-        .execute(pool)
-        .await?;
-    sqlx::query(CHANNEL_REVISION_STEP_GUARD_TRIGGER)
-        .execute(pool)
-        .await?;
-    sqlx::query(CHANNEL_REVISION_INSERT_GUARD_TRIGGER)
-        .execute(pool)
-        .await?;
-    sqlx::query(CHANNEL_REVISION_DELETE_GUARD_TRIGGER)
-        .execute(pool)
-        .await?;
-    sqlx::query(CHANNEL_ID_INSERT_GUARD_TRIGGER)
-        .execute(pool)
-        .await?;
-    sqlx::query(CHANNEL_ID_UPDATE_GUARD_TRIGGER)
-        .execute(pool)
-        .await?;
+    for ddl in [
+        CHANNEL_REVISION_UPDATE_GUARD_TRIGGER,
+        CHANNEL_REVISION_STEP_GUARD_TRIGGER,
+        CHANNEL_REVISION_INSERT_GUARD_TRIGGER,
+        CHANNEL_REVISION_DELETE_GUARD_TRIGGER,
+        CHANNEL_ID_INSERT_GUARD_TRIGGER,
+        CHANNEL_ID_UPDATE_GUARD_TRIGGER,
+    ] {
+        sqlx::query(ddl).execute(pool).await?;
+    }
     Ok(())
 }
 
@@ -884,92 +876,73 @@ pub const RULE_HISTORY_TABLE: &str = r#"
 // Schema Initialization Functions
 // ============================================================================
 
-/// Initialize io standard schema for testing
-///
-/// Creates all io-related tables.
-/// This includes:
-/// - service_config
-/// - sync_metadata
-/// - channels
-/// - telemetry_points, signal_points, control_points, adjustment_points
+async fn init_metadata(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(SERVICE_CONFIG_TABLE).execute(pool).await?;
+    sqlx::query(SYNC_METADATA_TABLE).execute(pool).await?;
+    Ok(())
+}
+
+async fn init_channels(pool: &SqlitePool) -> Result<()> {
+    init_metadata(pool).await?;
+    sqlx::query(CHANNELS_TABLE).execute(pool).await?;
+    install_channel_revision_guards(pool).await
+}
+
+/// Initialize channel, point and template tables, including revision guards.
 pub async fn init_io_schema(pool: &SqlitePool) -> Result<()> {
-    // Service metadata tables
-    sqlx::query(SERVICE_CONFIG_TABLE).execute(pool).await?;
-    sqlx::query(SYNC_METADATA_TABLE).execute(pool).await?;
-
-    // Core channel table
-    sqlx::query(CHANNELS_TABLE).execute(pool).await?;
-    install_channel_revision_guards(pool).await?;
-
-    // Point tables
-    sqlx::query(TELEMETRY_POINTS_TABLE).execute(pool).await?;
-    sqlx::query(SIGNAL_POINTS_TABLE).execute(pool).await?;
-    sqlx::query(CONTROL_POINTS_TABLE).execute(pool).await?;
-    sqlx::query(ADJUSTMENT_POINTS_TABLE).execute(pool).await?;
-
-    // Channel templates table
-    sqlx::query(CHANNEL_TEMPLATES_TABLE).execute(pool).await?;
-    sqlx::query(CHANNEL_TEMPLATES_SOURCE_INDEX)
-        .execute(pool)
-        .await?;
-
+    init_channels(pool).await?;
+    for ddl in [
+        TELEMETRY_POINTS_TABLE,
+        SIGNAL_POINTS_TABLE,
+        CONTROL_POINTS_TABLE,
+        ADJUSTMENT_POINTS_TABLE,
+        CHANNEL_TEMPLATES_TABLE,
+        CHANNEL_TEMPLATES_SOURCE_INDEX,
+    ] {
+        sqlx::query(ddl).execute(pool).await?;
+    }
     Ok(())
 }
 
-/// Initialize automation standard schema for testing
-///
-/// Creates all automation-related tables.
-/// This includes:
-/// - service_config
-/// - sync_metadata
-/// - channels (required by routing table foreign keys)
-/// - instances
-/// - measurement_routing, action_routing
-///
-/// No products table is created. Product definitions come from validated active
-/// Packs and an optional site directory at runtime.
-pub async fn init_automation_schema(pool: &SqlitePool) -> Result<()> {
-    // Service metadata tables
-    sqlx::query(SERVICE_CONFIG_TABLE).execute(pool).await?;
-    sqlx::query(SYNC_METADATA_TABLE).execute(pool).await?;
-
-    // Channels table (required by routing table foreign keys in unified database architecture)
-    sqlx::query(CHANNELS_TABLE).execute(pool).await?;
-    install_channel_revision_guards(pool).await?;
-
-    // Instance table (no longer references products table)
-    sqlx::query(INSTANCES_TABLE).execute(pool).await?;
-
-    // Routing tables
-    sqlx::query(MEASUREMENT_ROUTING_TABLE).execute(pool).await?;
-    sqlx::query(ACTION_ROUTING_TABLE).execute(pool).await?;
-    initialize_configuration_revisions(pool).await?;
-
-    // Instance property values (one row per property)
-    sqlx::query(INSTANCE_PROPERTIES_TABLE).execute(pool).await?;
-
+async fn init_instance_tables(pool: &SqlitePool) -> Result<()> {
+    for ddl in [
+        INSTANCES_TABLE,
+        MEASUREMENT_ROUTING_TABLE,
+        ACTION_ROUTING_TABLE,
+        INSTANCE_PROPERTIES_TABLE,
+    ] {
+        sqlx::query(ddl).execute(pool).await?;
+    }
     Ok(())
 }
 
-/// Initialize rules standard schema for testing
-///
-/// Creates all rules-related tables.
-/// This includes:
-/// - service_config
-/// - sync_metadata
-/// - rules (Vue Flow rule chains)
-/// - rule_history
-pub async fn init_rules_schema(pool: &SqlitePool) -> Result<()> {
-    // Service metadata tables
-    sqlx::query(SERVICE_CONFIG_TABLE).execute(pool).await?;
-    sqlx::query(SYNC_METADATA_TABLE).execute(pool).await?;
-
-    // Rule chains table (Vue Flow format)
+async fn init_rule_tables(pool: &SqlitePool) -> Result<()> {
     sqlx::query(RULE_CHAINS_TABLE).execute(pool).await?;
     sqlx::query(RULE_HISTORY_TABLE).execute(pool).await?;
-    initialize_configuration_revisions(pool).await?;
-
     Ok(())
+}
+
+/// Initialize the automation subset for services and fixtures.
+pub async fn init_automation_schema(pool: &SqlitePool) -> Result<()> {
+    init_channels(pool).await?;
+    init_instance_tables(pool).await?;
+    initialize_configuration_revisions(pool).await
+}
+
+/// Initialize the rules subset for services and fixtures.
+pub async fn init_rules_schema(pool: &SqlitePool) -> Result<()> {
+    init_metadata(pool).await?;
+    init_rule_tables(pool).await?;
+    initialize_configuration_revisions(pool).await
+}
+
+/// Initialize all current configuration tables after versioned migrations.
+/// The caller validates existing routes before replacing routing triggers.
+pub async fn init_configuration_schema(pool: &SqlitePool) -> Result<()> {
+    init_io_schema(pool).await?;
+    init_instance_tables(pool).await?;
+    init_rule_tables(pool).await?;
+    initialize_configuration_revisions(pool).await
 }
 
 #[cfg(test)]

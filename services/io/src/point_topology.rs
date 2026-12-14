@@ -163,13 +163,6 @@ impl PointMutation {
             Self::Delete { .. } => "delete",
         }
     }
-
-    fn point_id(&self) -> u32 {
-        match self {
-            Self::Create { definition, .. } => definition.point_id,
-            Self::Update { point_id, .. } | Self::Delete { point_id, .. } => *point_id,
-        }
-    }
 }
 
 /// One service application command and its atomicity boundary.
@@ -274,30 +267,13 @@ impl From<&PointTopologyMutation> for PointTopologyAudit {
     }
 }
 
-/// Per-item receipt emitted only after an atomic batch fully succeeds.
-#[derive(Debug, Clone)]
-pub struct PointBatchMutationOutcome {
-    pub operation: &'static str,
-    pub point_type: &'static str,
-    pub point_id: u32,
-    pub error: Option<String>,
-}
-
 /// Typed application result consumed by HTTP and future CLI/AI interfaces.
 #[derive(Debug, Clone)]
 pub enum PointTopologyMutationResult {
-    Single {
-        signal_name: String,
-    },
-    Batch {
-        outcomes: Vec<PointBatchMutationOutcome>,
-    },
-    Provisioned {
-        point_count: usize,
-    },
-    MappingsUpdated {
-        mapping_count: usize,
-    },
+    Single { signal_name: String },
+    Batch { point_count: usize },
+    Provisioned { point_count: usize },
+    MappingsUpdated { mapping_count: usize },
 }
 
 /// Accepted non-idempotent point-topology command.
@@ -630,24 +606,11 @@ async fn apply_topology_mutation(
             channel_id,
             mutations,
         } => {
-            let mut outcomes = Vec::with_capacity(mutations.len());
+            let point_count = mutations.len();
             for mutation in mutations {
-                let operation = mutation.operation();
-                let point_type = mutation.kind().code();
-                let point_id = mutation.point_id();
-                match apply_point_mutation(&mut *connection, channel_id, protocol, mutation).await {
-                    Ok(_) => {
-                        outcomes.push(PointBatchMutationOutcome {
-                            operation,
-                            point_type,
-                            point_id,
-                            error: None,
-                        });
-                    },
-                    Err(error) => return Err(error),
-                }
+                apply_point_mutation(connection, channel_id, protocol, mutation).await?;
             }
-            Ok(PointTopologyMutationResult::Batch { outcomes })
+            Ok(PointTopologyMutationResult::Batch { point_count })
         },
         PointTopologyMutation::Provision {
             channel_id,

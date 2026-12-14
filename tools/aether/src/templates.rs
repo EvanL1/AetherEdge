@@ -2,9 +2,9 @@
 //!
 //! Provides functionality to manage channel templates via HTTP API
 
+use crate::output::{confirm_delete, print_labeled, send_checked, send_checked_json};
 use anyhow::Result;
 use clap::Subcommand;
-use reqwest::Client;
 use serde_json::Value;
 use tracing::info;
 
@@ -69,15 +69,26 @@ pub async fn handle_command(cmd: TemplateCommands, base_url: &str, json: bool) -
 
     match cmd {
         TemplateCommands::List { protocol } => {
-            handle_list(&client, protocol.as_deref(), json).await?
+            let templates = client.list_templates(protocol.as_deref()).await?;
+            print_labeled("Templates", &templates, json)
         },
-        TemplateCommands::Get { id } => handle_get(&client, id, json).await?,
+        TemplateCommands::Get { id } => {
+            let template = client.get_template(id).await?;
+            print_labeled(format_args!("Template {id}"), &template, json)
+        },
         TemplateCommands::Snapshot {
             channel_id,
             name,
             description,
         } => {
-            handle_snapshot(&client, channel_id, &name, description, json).await?;
+            let result = client
+                .snapshot_channel(channel_id, &name, description)
+                .await?;
+            print_labeled(
+                format_args!("Template created from channel {channel_id}"),
+                &result,
+                json,
+            )
         },
         TemplateCommands::Apply {
             template_id,
@@ -85,93 +96,22 @@ pub async fn handle_command(cmd: TemplateCommands, base_url: &str, json: bool) -
             clear,
             slave_id,
         } => {
-            handle_apply(&client, template_id, channel_id, clear, slave_id, json).await?;
+            let result = client
+                .apply_template(template_id, channel_id, clear, slave_id)
+                .await?;
+            print_labeled(
+                format_args!("Template {template_id} applied to channel {channel_id}"),
+                &result,
+                json,
+            )
         },
-        TemplateCommands::Delete { id, force } => handle_delete(&client, id, force, json).await?,
+        TemplateCommands::Delete { id, force } => handle_delete(&client, id, force, json).await,
     }
-
-    Ok(())
-}
-
-async fn handle_list(client: &TemplateClient, protocol: Option<&str>, json: bool) -> Result<()> {
-    let templates = client.list_templates(protocol).await?;
-    if json {
-        crate::output::print_success(&templates);
-    } else {
-        println!("Templates: {}", serde_json::to_string_pretty(&templates)?);
-    }
-    Ok(())
-}
-
-async fn handle_get(client: &TemplateClient, id: i64, json: bool) -> Result<()> {
-    let template = client.get_template(id).await?;
-    if json {
-        crate::output::print_success(&template);
-    } else {
-        println!(
-            "Template {}: {}",
-            id,
-            serde_json::to_string_pretty(&template)?
-        );
-    }
-    Ok(())
-}
-
-async fn handle_snapshot(
-    client: &TemplateClient,
-    channel_id: u32,
-    name: &str,
-    description: Option<String>,
-    json: bool,
-) -> Result<()> {
-    let result = client
-        .snapshot_channel(channel_id, name, description)
-        .await?;
-    if json {
-        crate::output::print_success(&result);
-    } else {
-        println!(
-            "Template created from channel {}: {}",
-            channel_id,
-            serde_json::to_string_pretty(&result)?
-        );
-    }
-    Ok(())
-}
-
-async fn handle_apply(
-    client: &TemplateClient,
-    template_id: i64,
-    channel_id: u32,
-    clear: bool,
-    slave_id: Option<u8>,
-    json: bool,
-) -> Result<()> {
-    let result = client
-        .apply_template(template_id, channel_id, clear, slave_id)
-        .await?;
-    if json {
-        crate::output::print_success(&result);
-    } else {
-        println!(
-            "Template {} applied to channel {}: {}",
-            template_id,
-            channel_id,
-            serde_json::to_string_pretty(&result)?
-        );
-    }
-    Ok(())
 }
 
 async fn handle_delete(client: &TemplateClient, id: i64, force: bool, json: bool) -> Result<()> {
-    if !force && !json {
-        println!("Delete template {}? [y/N]", id);
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input)?;
-        if !input.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled");
-            return Ok(());
-        }
+    if !force && !json && !confirm_delete(format_args!("template {id}"))? {
+        return Ok(());
     }
     client.delete_template(id).await?;
     if json {
@@ -182,46 +122,9 @@ async fn handle_delete(client: &TemplateClient, id: i64, force: bool, json: bool
     Ok(())
 }
 
-fn access_token_from_env() -> Option<String> {
-    std::env::var("AETHER_ACCESS_TOKEN")
-        .ok()
-        .filter(|value| !value.trim().is_empty() && value.trim() == value)
-}
-
-pub(crate) struct TemplateClient {
-    client: Client,
-    base_url: String,
-    access_token: Option<String>,
-}
+crate::transport_security::service_client!(TemplateClient);
 
 impl TemplateClient {
-    pub(crate) fn new(base_url: &str) -> Result<Self> {
-        Ok(Self {
-            client: crate::gateway_client::client(base_url)?,
-            base_url: base_url.to_string(),
-            access_token: access_token_from_env(),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_access_token(base_url: &str, access_token: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::new(),
-            base_url: base_url.to_string(),
-            access_token: Some(access_token.to_string()),
-        })
-    }
-
-    fn apply_auth(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
-        match &self.access_token {
-            Some(token) => {
-                crate::transport_security::require_secure_bearer_transport(&self.base_url)?;
-                Ok(request.bearer_auth(token))
-            },
-            None => Ok(request),
-        }
-    }
-
     pub(crate) async fn list_templates(&self, protocol: Option<&str>) -> Result<Value> {
         let mut url = format!("{}/api/templates", self.base_url);
         if let Some(p) = protocol {
@@ -242,15 +145,7 @@ impl TemplateClient {
         let request = self
             .client
             .get(format!("{}/api/templates/{}", self.base_url, id));
-        let response = self.apply_auth(request)?.send().await?;
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to get template: {}",
-                response.status()
-            ))
-        }
+        send_checked_json(self.apply_auth(request)?, "Failed to get template").await
     }
 
     #[allow(clippy::disallowed_methods)]
@@ -268,23 +163,7 @@ impl TemplateClient {
         if let Some(d) = description {
             body["description"] = serde_json::json!(d);
         }
-        let request = self
-            .client
-            .post(&url)
-            .json(&body)
-            .header("x-aether-confirmed", "true");
-        let response = self.apply_auth(request)?.send().await?;
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            Err(anyhow::anyhow!(
-                "Failed to snapshot channel: {} - {}",
-                status,
-                text
-            ))
-        }
+        self.post(&url, &body, "Failed to snapshot channel").await
     }
 
     #[allow(clippy::disallowed_methods)]
@@ -302,26 +181,26 @@ impl TemplateClient {
         if let Some(sid) = slave_id {
             body["slave_id_override"] = serde_json::json!(sid);
         }
+        let url = format!(
+            "{}/api/templates/{template_id}/apply/{channel_id}",
+            self.base_url
+        );
+        self.post(&url, &body, "Failed to apply template").await
+    }
+
+    async fn post(&self, url: &str, body: &Value, context: &str) -> Result<Value> {
         let request = self
             .client
-            .post(format!(
-                "{}/api/templates/{}/apply/{}",
-                self.base_url, template_id, channel_id
-            ))
-            .json(&body)
+            .post(url)
+            .json(body)
             .header("x-aether-confirmed", "true");
         let response = self.apply_auth(request)?.send().await?;
-        if response.status().is_success() {
-            Ok(response.json().await?)
-        } else {
-            let status = response.status();
-            let body_text = response.text().await.unwrap_or_default();
-            Err(anyhow::anyhow!(
-                "Failed to apply template: {} - {}",
-                status,
-                body_text
-            ))
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!("{context}: {status} - {text}");
         }
+        Ok(response.json().await?)
     }
 
     async fn delete_template(&self, id: i64) -> Result<()> {
@@ -329,27 +208,19 @@ impl TemplateClient {
             .client
             .delete(format!("{}/api/templates/{}", self.base_url, id))
             .header("x-aether-confirmed", "true");
-        let response = self.apply_auth(request)?.send().await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(
-                "Failed to delete template: {}",
-                response.status()
-            ))
-        }
+        send_checked(self.apply_auth(request)?, "Failed to delete template").await?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::TemplateClient;
-    use reqwest::Client;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
-    async fn template_reads_attach_bearer_when_a_token_is_present() {
+    async fn template_reads_attach_bearer_when_a_token_is_present() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/templates"))
@@ -359,13 +230,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client =
-            TemplateClient::with_access_token(&server.uri(), "signed-access-token").unwrap();
-        client.list_templates(None).await.unwrap();
+        let client = TemplateClient::with_access_token(&server.uri(), "signed-access-token")?;
+        client.list_templates(None).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn template_reads_remain_available_without_an_access_token() {
+    async fn template_reads_remain_available_without_an_access_token() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/templates"))
@@ -374,23 +245,23 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = TemplateClient {
-            client: Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
-        client.list_templates(None).await.unwrap();
+        let client = TemplateClient::from_token(&server.uri(), None)?;
+        client.list_templates(None).await?;
 
-        let requests = server.received_requests().await.unwrap();
+        let requests = server
+            .received_requests()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("request recording disabled"))?;
         assert_eq!(requests.len(), 1);
         assert!(
             requests[0].headers.get("authorization").is_none(),
             "tokenless reads must go out unauthenticated"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn template_mutations_send_the_confirmed_header() {
+    async fn template_mutations_send_the_confirmed_header() -> anyhow::Result<()> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/templates/from-channel/7"))
@@ -414,22 +285,20 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = TemplateClient {
-            client: Client::new(),
-            base_url: server.uri(),
-            access_token: None,
-        };
-        client.snapshot_channel(7, "snap", None).await.unwrap();
-        client.apply_template(1, 7, false, None).await.unwrap();
-        client.delete_template(1).await.unwrap();
+        let client = TemplateClient::from_token(&server.uri(), None)?;
+        client.snapshot_channel(7, "snap", None).await?;
+        client.apply_template(1, 7, false, None).await?;
+        client.delete_template(1).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn authenticated_template_reads_refuse_remote_plaintext_transport() {
+    async fn authenticated_template_reads_refuse_remote_plaintext_transport() -> anyhow::Result<()>
+    {
         let client =
-            TemplateClient::with_access_token("http://192.0.2.10:6005", "signed-access-token")
-                .unwrap();
+            TemplateClient::with_access_token("http://192.0.2.10:6005", "signed-access-token")?;
         let error = client.list_templates(None).await.unwrap_err().to_string();
         assert!(error.contains("non-loopback plaintext"), "{error}");
+        Ok(())
     }
 }

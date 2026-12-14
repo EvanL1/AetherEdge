@@ -6,33 +6,24 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use aether_core::PointType;
 use async_trait::async_trait;
 use bytes::{Buf, BytesMut};
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio::net::TcpStream;
 
-use crate::protocols::core::data::{DataBatch, DataPoint, Value};
+use crate::protocols::core::data::DataBatch;
 use crate::protocols::core::diagnostics::AtomicDiagnostics;
 use crate::protocols::core::error::{GatewayError, Result};
 use crate::protocols::core::metadata::{
     DriverMetadata, HasMetadata, ParameterMetadata, ParameterType,
 };
-use crate::protocols::core::point::TransformConfig;
-use crate::protocols::core::traits::{
-    ConnectionState, DataEvent, DataEventReceiver, DataEventSender, Diagnostics, PollResult,
-    data_event_channel,
-};
+use crate::protocols::core::point::PointConfig;
+use crate::protocols::core::traits::{ConnectionState, DataEventReceiver, Diagnostics, PollResult};
 use crate::protocols::runtime::ChannelRuntime;
 
-use super::tcp_terminal_server::{
-    MAX_CONNECTIONS, ReadDeadlines, ReadOutcome, ServerContext, read_bounded, run_accept_loop,
-};
+use super::tcp_terminal_server::{self, ServerContext, TerminalServer};
 
 const DELIMITER: u8 = 0x7e;
 const ESCAPE: u8 = 0x7d;
@@ -145,19 +136,11 @@ pub(crate) fn parse_point_mapping(
             "JT/T 808 location reports only map telemetry and signal points".to_owned(),
         ));
     }
-    serde_json::from_value(mapping.clone())
+    Jt808PointMapping::deserialize(mapping)
         .map_err(|error| GatewayError::Config(format!("invalid JT/T 808 mapping: {error}")))
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Jt808PointConfig {
-    pub(crate) point_id: u32,
-    pub(crate) point_type: PointType,
-    pub(crate) mapping: Jt808PointMapping,
-    pub(crate) scale: f64,
-    pub(crate) offset: f64,
-    pub(crate) reverse: bool,
-}
+type Jt808PointConfig = PointConfig<Jt808PointMapping>;
 
 #[derive(Debug, Clone)]
 struct Jt808Header {
@@ -178,16 +161,9 @@ struct Jt808Message {
 /// Event-driven authenticated JT/T 808 server.
 pub struct Jt808Channel {
     channel_id: u32,
-    params: Jt808ParamsConfig,
+    params: Arc<Jt808ParamsConfig>,
     points: Arc<Vec<Jt808PointConfig>>,
-    listener: Option<TcpListener>,
-    event_tx: DataEventSender,
-    event_rx: Option<DataEventReceiver>,
-    state: Arc<AtomicU8>,
-    diagnostics: Arc<AtomicDiagnostics>,
-    cancellation: CancellationToken,
-    server_handle: Option<JoinHandle<()>>,
-    deadlines: ReadDeadlines,
+    server: TerminalServer,
 }
 
 impl Jt808Channel {
@@ -197,71 +173,12 @@ impl Jt808Channel {
         points: Vec<Jt808PointConfig>,
     ) -> Result<Self> {
         params.validate()?;
-        let (event_tx, event_rx) = data_event_channel();
         Ok(Self {
             channel_id,
-            params,
+            params: Arc::new(params),
             points: Arc::new(points),
-            listener: None,
-            event_tx,
-            event_rx: Some(event_rx),
-            state: Arc::new(AtomicU8::new(ConnectionState::Disconnected.into())),
-            diagnostics: Arc::new(AtomicDiagnostics::new()),
-            cancellation: CancellationToken::new(),
-            server_handle: None,
-            deadlines: ReadDeadlines::DEFAULT,
+            server: TerminalServer::new(),
         })
-    }
-
-    fn set_state(&self, state: ConnectionState) {
-        self.state.store(state.into(), Ordering::SeqCst);
-        let _ = self.event_tx.try_send(DataEvent::ConnectionChanged(state));
-    }
-
-    /// Cancels the accept loop, waits for it to exit, and releases the socket.
-    async fn release_listener(&mut self) {
-        self.cancellation.cancel();
-        if let Some(handle) = self.server_handle.take() {
-            let _ = handle.await;
-        }
-        self.listener = None;
-    }
-
-    async fn run_server(
-        listener: TcpListener,
-        auth_tokens: Arc<HashMap<String, String>>,
-        points: Arc<Vec<Jt808PointConfig>>,
-        context: ServerContext,
-        cancellation: CancellationToken,
-        deadlines: ReadDeadlines,
-    ) {
-        let event_tx = context.event_tx.clone();
-        let diagnostics = Arc::clone(&context.diagnostics);
-        let accept_cancellation = cancellation.clone();
-        run_accept_loop(listener, context, accept_cancellation, move |stream| {
-            let auth_tokens = Arc::clone(&auth_tokens);
-            let points = Arc::clone(&points);
-            let event_tx = event_tx.clone();
-            let diagnostics = Arc::clone(&diagnostics);
-            let cancellation = cancellation.clone();
-            async move {
-                if let Err(error) = handle_connection(
-                    stream,
-                    &auth_tokens,
-                    &points,
-                    &event_tx,
-                    &diagnostics,
-                    &cancellation,
-                    deadlines,
-                )
-                .await
-                {
-                    diagnostics.record_error(error.to_string());
-                    let _ = event_tx.try_send(DataEvent::Error(error.to_string()));
-                }
-            }
-        })
-        .await;
     }
 }
 
@@ -304,29 +221,11 @@ impl ChannelRuntime for Jt808Channel {
     }
 
     async fn connect(&mut self) -> Result<()> {
-        self.set_state(ConnectionState::Connecting);
-        // Release the socket this channel may still be listening on. Binding
-        // first collides with our own accept loop, and the resulting AddrInUse
-        // strands the channel in Connecting, where every later reconnect
-        // attempt repeats the same collision against the same live listener.
-        self.release_listener().await;
-        let bound = TcpListener::bind(&self.params.bind).await;
-        let listener = match bound {
-            Ok(listener) => listener,
-            Err(error) => {
-                self.set_state(ConnectionState::Error);
-                return Err(GatewayError::Connection(error.to_string()));
-            },
-        };
-        self.listener = Some(listener);
-        self.cancellation = CancellationToken::new();
-        self.set_state(ConnectionState::Connected);
-        Ok(())
+        self.server.connect(&self.params.bind).await
     }
 
     async fn disconnect(&mut self) -> Result<()> {
-        self.release_listener().await;
-        self.set_state(ConnectionState::Disconnected);
+        self.server.disconnect().await;
         Ok(())
     }
 
@@ -335,101 +234,57 @@ impl ChannelRuntime for Jt808Channel {
     }
 
     fn take_event_receiver(&mut self) -> Option<DataEventReceiver> {
-        self.event_rx.take()
+        self.server.take_event_receiver()
     }
 
     async fn start_events(&mut self) -> Result<()> {
-        if self
-            .server_handle
-            .as_ref()
-            .is_some_and(|handle| !handle.is_finished())
-        {
-            return Ok(());
-        }
-        let listener = self.listener.take().ok_or(GatewayError::NotConnected)?;
-        self.server_handle = Some(tokio::spawn(Self::run_server(
-            listener,
-            Arc::new(self.params.auth_tokens.clone()),
-            Arc::clone(&self.points),
-            ServerContext {
-                state: Arc::clone(&self.state),
-                event_tx: self.event_tx.clone(),
-                diagnostics: Arc::clone(&self.diagnostics),
-                max_connections: MAX_CONNECTIONS,
-            },
-            self.cancellation.clone(),
-            self.deadlines,
-        )));
-        Ok(())
+        let params = Arc::clone(&self.params);
+        let points = Arc::clone(&self.points);
+        self.server.start_events(move |stream, context| {
+            handle_connection(stream, Arc::clone(&params), Arc::clone(&points), context)
+        })
     }
 
     async fn stop_events(&mut self) -> Result<()> {
-        self.cancellation.cancel();
-        if let Some(handle) = self.server_handle.take() {
-            let _ = handle.await;
-        }
+        self.server.stop_events().await;
         Ok(())
     }
 
     async fn diagnostics(&self) -> Result<Diagnostics> {
-        let snapshot = self.diagnostics.snapshot();
-        Ok(Diagnostics {
-            protocol: "jt808".to_owned(),
-            connection_state: self.connection_state(),
-            read_count: snapshot.read_count,
-            write_count: snapshot.write_count,
-            error_count: snapshot.error_count,
-            last_error: snapshot.last_error,
-            extra: serde_json::json!({
-                "channel_id": self.channel_id,
-                "bind": self.params.bind,
+        Ok(self.server.diagnostics(
+            "jt808",
+            serde_json::json!({
+                "channel_id":self.channel_id,
+                "bind":self.params.bind,
                 "terminal_count": self.params.auth_tokens.len(),
-                "point_count": self.points.len()
+                "point_count":self.points.len()
             }),
-        })
+        ))
     }
 
     fn connection_state(&self) -> ConnectionState {
-        ConnectionState::from(self.state.load(Ordering::SeqCst))
+        self.server.connection_state()
     }
 }
 
 async fn handle_connection(
     mut stream: TcpStream,
-    auth_tokens: &HashMap<String, String>,
-    points: &[Jt808PointConfig],
-    event_tx: &DataEventSender,
-    diagnostics: &AtomicDiagnostics,
-    cancellation: &CancellationToken,
-    deadlines: ReadDeadlines,
+    params: Arc<Jt808ParamsConfig>,
+    points: Arc<Vec<Jt808PointConfig>>,
+    context: Arc<ServerContext>,
 ) -> Result<()> {
     let mut buffer = BytesMut::with_capacity(4_096);
     let mut authenticated_terminal: Option<String> = None;
     let mut platform_sequence = 0_u16;
-    loop {
-        let outcome = read_bounded(
+    while context
+        .read(
             &mut stream,
             &mut buffer,
-            deadlines,
             authenticated_terminal.is_some(),
-            cancellation,
+            "JT/T 808 terminal held a connection without authenticating",
         )
-        .await?;
-        match outcome {
-            ReadOutcome::Bytes => {},
-            ReadOutcome::Closed => return Ok(()),
-            // A terminal that authenticated and then went quiet is an ordinary
-            // vehicle losing coverage. One that never authenticated is a peer
-            // occupying a connection slot it never earned, so say so.
-            ReadOutcome::TimedOut => {
-                return match authenticated_terminal {
-                    Some(_) => Ok(()),
-                    None => Err(GatewayError::Protocol(
-                        "JT/T 808 terminal held a connection without authenticating".to_owned(),
-                    )),
-                };
-            },
-        }
+        .await?
+    {
         while let Some(message) = decode_next_message(&mut buffer)? {
             if message.header.encrypted != 0 {
                 return Err(GatewayError::Unsupported(format!(
@@ -442,7 +297,7 @@ async fn handle_connection(
                     "JT/T 808 subpackage reassembly is not configured".to_owned(),
                 ));
             }
-            let Some(token) = auth_tokens.get(&message.header.terminal_id) else {
+            let Some(token) = params.auth_tokens.get(&message.header.terminal_id) else {
                 return Err(GatewayError::Protocol(format!(
                     "JT/T 808 terminal {} is not configured",
                     message.header.terminal_id
@@ -470,11 +325,7 @@ async fn handle_connection(
                             platform_sequence,
                             RESULT_FAILURE,
                         )?;
-                        stream
-                            .write_all(&response)
-                            .await
-                            .map_err(GatewayError::Io)?;
-                        diagnostics.inc_write();
+                        context.reply(&mut stream, &response).await?;
                         return Err(GatewayError::Protocol(format!(
                             "JT/T 808 terminal {} supplied an incorrect token",
                             message.header.terminal_id
@@ -493,24 +344,17 @@ async fn handle_connection(
                     }
                     if message.header.message_id == MSG_LOCATION {
                         let values = decode_location(&message.body)?;
-                        let batch = project_points(points, &values, diagnostics);
-                        if !batch.is_empty() {
-                            diagnostics.add_read(batch.len() as u64);
-                            let _ = event_tx.try_send(DataEvent::DataUpdate(batch));
-                        }
+                        context.publish(project_points(&points, &values, &context.diagnostics));
                     }
                     encode_general_response(&message.header, platform_sequence, RESULT_SUCCESS)?
                 },
                 MSG_TERMINAL_GENERAL_RESPONSE => continue,
                 _ => encode_general_response(&message.header, platform_sequence, RESULT_FAILURE)?,
             };
-            stream
-                .write_all(&response)
-                .await
-                .map_err(GatewayError::Io)?;
-            diagnostics.inc_write();
+            context.reply(&mut stream, &response).await?;
         }
     }
+    Ok(())
 }
 
 fn decode_next_message(buffer: &mut BytesMut) -> Result<Option<Jt808Message>> {
@@ -830,31 +674,9 @@ fn project_points(
     values: &HashMap<Jt808Field, f64>,
     diagnostics: &AtomicDiagnostics,
 ) -> DataBatch {
-    let mut batch = DataBatch::with_capacity(points.len());
-    for point in points {
-        let Some(raw) = values.get(&point.mapping.field) else {
-            continue;
-        };
-        let value = if point.point_type == PointType::Signal {
-            Value::Bool(if point.reverse {
-                *raw == 0.0
-            } else {
-                *raw != 0.0
-            })
-        } else {
-            let transformed = TransformConfig::linear(point.scale, point.offset).apply(*raw);
-            if !transformed.is_finite() {
-                diagnostics.record_error(format!(
-                    "JT/T 808 point {} transformed to a non-finite value",
-                    point.point_id
-                ));
-                continue;
-            }
-            Value::Float(transformed)
-        };
-        batch.add(DataPoint::new(point.point_id, point.point_type, value));
-    }
-    batch
+    tcp_terminal_server::project_points("JT/T 808", points, diagnostics, |address| {
+        values.get(&address.field).copied()
+    })
 }
 
 /// Compares a supplied token against the configured one in constant time.
@@ -878,476 +700,4 @@ fn be_u32(bytes: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::AsyncReadExt;
-    use tokio::time::{Duration, timeout};
-
-    #[test]
-    fn token_comparison_examines_every_configured_byte() {
-        // Constant time is not observable from a test; what is testable is that
-        // the comparison still answers correctly at both ends of the token and
-        // on a length mismatch.
-        let expected = b"provisioned-token";
-        assert!(tokens_match(expected, expected));
-        assert!(!tokens_match(b"Xrovisioned-token", expected));
-        assert!(!tokens_match(b"provisioned-tokeX", expected));
-        assert!(!tokens_match(b"provisioned-toke", expected));
-        assert!(!tokens_match(b"provisioned-tokenX", expected));
-        assert!(!tokens_match(b"", expected));
-    }
-
-    #[test]
-    fn point_projection_matches_the_shared_transform() {
-        // Every adapter has to agree with TransformConfig bit for bit; a fused
-        // multiply-add rounds once where the shared transform rounds twice, so
-        // the same point read through two adapters would not compare equal.
-        let (raw, scale, offset) = (0.1_f64, 0.1_f64, -0.01_f64);
-        assert_ne!(
-            raw.mul_add(scale, offset),
-            TransformConfig::linear(scale, offset).apply(raw),
-            "pick constants that actually distinguish the two formulas"
-        );
-        let points = vec![Jt808PointConfig {
-            point_id: 3,
-            point_type: PointType::Telemetry,
-            mapping: Jt808PointMapping {
-                field: Jt808Field::SpeedKmh,
-            },
-            scale,
-            offset,
-            reverse: false,
-        }];
-        let values = HashMap::from([(Jt808Field::SpeedKmh, raw)]);
-
-        let batch = project_points(&points, &values, &AtomicDiagnostics::new());
-
-        assert_eq!(
-            batch.iter().next().expect("point").value,
-            Value::Float(TransformConfig::linear(scale, offset).apply(raw))
-        );
-    }
-
-    #[test]
-    fn one_unrepresentable_point_does_not_cost_the_rest_of_the_report() {
-        // Failing the batch used to drop the vehicle's connection, so a single
-        // misconfigured scale silently cost every other point on that vehicle.
-        let point = |point_id, scale, offset| Jt808PointConfig {
-            point_id,
-            point_type: PointType::Telemetry,
-            mapping: Jt808PointMapping {
-                field: Jt808Field::SpeedKmh,
-            },
-            scale,
-            offset,
-            reverse: false,
-        };
-        let points = vec![point(1, f64::MAX, f64::MAX), point(2, 1.0, 0.0)];
-        let values = HashMap::from([(Jt808Field::SpeedKmh, 88.6)]);
-        let diagnostics = AtomicDiagnostics::new();
-
-        let batch = project_points(&points, &values, &diagnostics);
-
-        let survivor = batch.iter().next().expect("the healthy point survives");
-        assert_eq!(survivor.id, 2);
-        assert_eq!(survivor.value, Value::Float(88.6));
-        assert_eq!(batch.len(), 1);
-        assert_eq!(diagnostics.error_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_terminal_that_guesses_a_token_is_answered_once_and_closed() {
-        // An unconfigured terminal id is already dropped on sight. Leaving the
-        // socket open after a bad token made a known id the one thing on this
-        // server that answers guesses for as long as the peer cares to ask.
-        let bind = free_port().await;
-        let mut channel = channel_on(&bind);
-        channel.connect().await.expect("connect");
-        channel.start_events().await.expect("start events");
-
-        let identity = Jt808Header {
-            message_id: MSG_AUTHENTICATE,
-            terminal_id: "013800138000".to_owned(),
-            sequence: 1,
-            version: None,
-            encrypted: 0,
-            subpackaged: false,
-        };
-        let mut terminal = TcpStream::connect(&bind).await.expect("terminal");
-        let guess = encode_message(MSG_AUTHENTICATE, &identity, 1, b"wrong-token").expect("guess");
-        terminal.write_all(&guess).await.expect("send guess");
-
-        let mut answer = Vec::new();
-        timeout(Duration::from_secs(5), terminal.read_to_end(&mut answer))
-            .await
-            .expect("a rejected terminal must be closed, not left to guess again")
-            .expect("read");
-
-        let decoded = unescape(&answer[1..answer.len() - 1]).expect("unescape");
-        let response = decode_message(&decoded).expect("platform response");
-        assert_eq!(response.header.message_id, MSG_PLATFORM_GENERAL_RESPONSE);
-        assert_eq!(
-            response.body.last(),
-            Some(&RESULT_FAILURE),
-            "the terminal still learns why it was refused"
-        );
-        assert!(
-            channel
-                .diagnostics
-                .last_error()
-                .is_some_and(|error| error.contains("incorrect token")),
-            "a token guess must be visible to an operator"
-        );
-
-        channel.disconnect().await.expect("disconnect");
-    }
-
-    /// Binds an ephemeral port and hands it back so a channel can claim it.
-    async fn free_port() -> String {
-        let probe = TcpListener::bind("127.0.0.1:0").await.expect("probe");
-        let address = probe.local_addr().expect("address");
-        drop(probe);
-        address.to_string()
-    }
-
-    fn channel_on(bind: &str) -> Jt808Channel {
-        Jt808Channel::new(
-            Jt808ParamsConfig {
-                bind: bind.to_owned(),
-                auth_tokens: HashMap::from([(
-                    "013800138000".to_owned(),
-                    "provisioned-token".to_owned(),
-                )]),
-            },
-            1,
-            vec![Jt808PointConfig {
-                point_id: 8,
-                point_type: PointType::Telemetry,
-                mapping: Jt808PointMapping {
-                    field: Jt808Field::SpeedKmh,
-                },
-                scale: 1.0,
-                offset: 0.0,
-                reverse: false,
-            }],
-        )
-        .expect("channel")
-    }
-
-    fn location_body() -> Vec<u8> {
-        let mut body = Vec::new();
-        body.extend_from_slice(&0_u32.to_be_bytes());
-        body.extend_from_slice(&3_u32.to_be_bytes());
-        body.extend_from_slice(&30_901_248_u32.to_be_bytes());
-        body.extend_from_slice(&103_767_680_u32.to_be_bytes());
-        body.extend_from_slice(&500_u16.to_be_bytes());
-        body.extend_from_slice(&886_u16.to_be_bytes());
-        body.extend_from_slice(&123_u16.to_be_bytes());
-        // BCD collection time; a location report is 28 bytes before extensions.
-        body.extend_from_slice(&[0x24, 1, 2, 3, 4, 5]);
-        body
-    }
-
-    /// Authenticates over `bind` and reports one location, returning the socket
-    /// so the caller keeps the connection open.
-    async fn report_one_location(bind: &str) -> TcpStream {
-        let identity = Jt808Header {
-            message_id: MSG_AUTHENTICATE,
-            terminal_id: "013800138000".to_owned(),
-            sequence: 1,
-            version: None,
-            encrypted: 0,
-            subpackaged: false,
-        };
-        let mut terminal = TcpStream::connect(bind).await.expect("terminal");
-        let authentication =
-            encode_message(MSG_AUTHENTICATE, &identity, 1, b"provisioned-token").expect("auth");
-        terminal
-            .write_all(&authentication)
-            .await
-            .expect("send auth");
-        let location =
-            encode_message(MSG_LOCATION, &identity, 2, &location_body()).expect("location");
-        terminal.write_all(&location).await.expect("send location");
-        terminal
-    }
-
-    async fn next_data_update(receiver: &mut DataEventReceiver) -> DataBatch {
-        loop {
-            let event = timeout(Duration::from_secs(5), receiver.recv())
-                .await
-                .expect("event timeout")
-                .expect("event");
-            if let DataEvent::DataUpdate(batch) = event {
-                return batch;
-            }
-        }
-    }
-
-    fn header(version: Option<u8>) -> Jt808Header {
-        Jt808Header {
-            message_id: MSG_LOCATION,
-            terminal_id: if version.is_some() {
-                "00000000138001380000".to_owned()
-            } else {
-                "013800138000".to_owned()
-            },
-            sequence: 7,
-            version,
-            encrypted: 0,
-            subpackaged: false,
-        }
-    }
-
-    #[test]
-    fn registration_response_never_carries_the_configured_token() {
-        // A terminal id arrives BCD-decoded off the wire and is a printed,
-        // often sequential SIM-style number. Returning the token here would
-        // let any peer that names a configured id collect the credential and
-        // then pass the authentication gate, making that gate ornamental.
-        let mut header = header(None);
-        header.message_id = MSG_REGISTER;
-        header.sequence = 0x0007;
-        let frame =
-            encode_register_response(&header, 0x0011, RESULT_SUCCESS).expect("register response");
-        let token = b"super-secret-token";
-
-        assert!(
-            frame
-                .windows(token.len())
-                .all(|window| window != token.as_slice()),
-            "registration response must not embed a credential"
-        );
-        let message = decode_message(&frame[1..frame.len() - 1]).expect("decode");
-        assert_eq!(message.body, [0x00, 0x07, RESULT_SUCCESS]);
-    }
-
-    #[test]
-    fn escaped_2013_message_round_trips() {
-        let framed =
-            encode_message(MSG_HEARTBEAT, &header(None), 7, &[0x7e, 0x7d]).expect("message");
-        let mut buffer = BytesMut::from(framed.as_slice());
-        let message = decode_next_message(&mut buffer)
-            .expect("decode")
-            .expect("message");
-        assert_eq!(message.header.terminal_id, "013800138000");
-        assert_eq!(message.body, [0x7e, 0x7d]);
-        assert!(buffer.is_empty());
-    }
-
-    #[test]
-    fn versioned_header_round_trips_with_twenty_digit_terminal() {
-        let framed = encode_message(MSG_HEARTBEAT, &header(Some(1)), 9, &[]).expect("message");
-        let mut buffer = BytesMut::from(framed.as_slice());
-        let message = decode_next_message(&mut buffer)
-            .expect("decode")
-            .expect("message");
-        assert_eq!(message.header.version, Some(1));
-        assert_eq!(message.header.terminal_id, "00000000138001380000");
-    }
-
-    #[test]
-    fn location_and_extensions_decode_engineering_units() {
-        let mut body = Vec::new();
-        body.extend_from_slice(&1_u32.to_be_bytes());
-        body.extend_from_slice(&3_u32.to_be_bytes());
-        body.extend_from_slice(&30_901_248_u32.to_be_bytes());
-        body.extend_from_slice(&103_767_680_u32.to_be_bytes());
-        body.extend_from_slice(&500_u16.to_be_bytes());
-        body.extend_from_slice(&886_u16.to_be_bytes());
-        body.extend_from_slice(&123_u16.to_be_bytes());
-        body.extend_from_slice(&[0x24, 1, 2, 3, 4, 5]);
-        body.extend_from_slice(&[0x01, 4]);
-        body.extend_from_slice(&12_345_u32.to_be_bytes());
-        body.extend_from_slice(&[0x06, 2]);
-        body.extend_from_slice(&(-55_i16).to_be_bytes());
-        let values = decode_location(&body).expect("location");
-        assert_eq!(values[&Jt808Field::Latitude], 30.901248);
-        assert_eq!(values[&Jt808Field::Longitude], 103.76768);
-        assert_eq!(values[&Jt808Field::SpeedKmh], 88.6);
-        assert_eq!(values[&Jt808Field::MileageKm], 1234.5);
-        assert_eq!(values[&Jt808Field::TemperatureC], -5.5);
-        assert_eq!(values[&Jt808Field::AccOn], 1.0);
-        assert_eq!(values[&Jt808Field::Positioned], 1.0);
-    }
-
-    #[test]
-    fn a_channel_accepts_exactly_one_terminal() {
-        // Points name a location field and nothing else, so two configured
-        // terminals would write the same point IDs and the later report would
-        // overwrite the earlier one with another vehicle's readings.
-        let config = |tokens: serde_json::Value| -> Jt808ParamsConfig {
-            serde_json::from_value(serde_json::json!({ "auth_tokens": tokens })).expect("config")
-        };
-
-        let missing = config(serde_json::json!({}));
-        assert_eq!(missing.bind, DEFAULT_BIND);
-        assert!(missing.validate().is_err());
-
-        config(serde_json::json!({"013800138000": "provisioned-token"}))
-            .validate()
-            .expect("one terminal per channel is the supported shape");
-
-        let two = config(serde_json::json!({
-            "013800138000": "provisioned-token",
-            "013800138001": "another-token"
-        }));
-        let error = two.validate().expect_err("two terminals must be refused");
-        assert!(
-            error.to_string().contains("its own channel"),
-            "the error must say what to do instead: {error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn authenticated_tcp_terminal_emits_location_events() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
-        let terminal = "013800138000";
-        let token = "provisioned-token";
-        let auth_tokens = HashMap::from([(terminal.to_owned(), token.to_owned())]);
-        let points = vec![Jt808PointConfig {
-            point_id: 8,
-            point_type: PointType::Telemetry,
-            mapping: Jt808PointMapping {
-                field: Jt808Field::SpeedKmh,
-            },
-            scale: 1.0,
-            offset: 0.0,
-            reverse: false,
-        }];
-        let (event_tx, mut event_rx) = data_event_channel();
-        let diagnostics = Arc::new(AtomicDiagnostics::new());
-        let cancellation = CancellationToken::new();
-        let server_cancellation = cancellation.clone();
-        let server_diagnostics = Arc::clone(&diagnostics);
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            handle_connection(
-                stream,
-                &auth_tokens,
-                &points,
-                &event_tx,
-                &server_diagnostics,
-                &server_cancellation,
-                ReadDeadlines::DEFAULT,
-            )
-            .await
-        });
-
-        let mut client = TcpStream::connect(address).await.expect("client");
-        let identity = Jt808Header {
-            message_id: MSG_AUTHENTICATE,
-            terminal_id: terminal.to_owned(),
-            sequence: 1,
-            version: None,
-            encrypted: 0,
-            subpackaged: false,
-        };
-        let authentication = encode_message(MSG_AUTHENTICATE, &identity, 1, token.as_bytes())
-            .expect("authentication");
-        client
-            .write_all(&authentication)
-            .await
-            .expect("send authentication");
-
-        let mut body = Vec::new();
-        body.extend_from_slice(&0_u32.to_be_bytes());
-        body.extend_from_slice(&3_u32.to_be_bytes());
-        body.extend_from_slice(&30_901_248_u32.to_be_bytes());
-        body.extend_from_slice(&103_767_680_u32.to_be_bytes());
-        body.extend_from_slice(&500_u16.to_be_bytes());
-        body.extend_from_slice(&886_u16.to_be_bytes());
-        body.extend_from_slice(&123_u16.to_be_bytes());
-        body.extend_from_slice(&[0x24, 1, 2, 3, 4, 5]);
-        let location = encode_message(MSG_LOCATION, &identity, 2, &body).expect("location");
-        client.write_all(&location).await.expect("send location");
-
-        let event = timeout(Duration::from_secs(1), event_rx.recv())
-            .await
-            .expect("event timeout")
-            .expect("event");
-        let DataEvent::DataUpdate(batch) = event else {
-            panic!("expected data event");
-        };
-        let point = batch.iter().next().expect("point");
-        assert_eq!(point.id, 8);
-        assert_eq!(point.value, Value::Float(88.6));
-
-        cancellation.cancel();
-        drop(client);
-        server.await.expect("server task").expect("connection");
-        assert_eq!(diagnostics.read_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn connect_reclaims_the_port_its_own_listener_still_holds() {
-        // The supervisor reconnects by calling connect() again. Binding before
-        // releasing the live listener returns AddrInUse against ourselves, and
-        // because connect() has already moved the channel out of Connected,
-        // every later attempt collides the same way: a permanent zombie.
-        let bind = free_port().await;
-        let mut channel = channel_on(&bind);
-        let mut events = channel.take_event_receiver().expect("receiver");
-        channel.connect().await.expect("first connect");
-        channel.start_events().await.expect("start events");
-
-        channel
-            .connect()
-            .await
-            .expect("connect must reclaim the port this channel is listening on");
-        channel.start_events().await.expect("restart events");
-
-        // Rebinding is only half the job: the rebuilt server has to serve.
-        let terminal = report_one_location(&bind).await;
-        let batch = next_data_update(&mut events).await;
-        assert_eq!(
-            batch.iter().next().expect("point").value,
-            Value::Float(88.6)
-        );
-
-        drop(terminal);
-        channel.disconnect().await.expect("disconnect");
-    }
-
-    #[tokio::test]
-    async fn a_failed_bind_leaves_a_state_the_supervisor_will_retry() {
-        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let bind = occupied.local_addr().expect("address").to_string();
-        let mut channel = channel_on(&bind);
-
-        assert!(channel.connect().await.is_err());
-        assert!(
-            !channel.connection_state().is_connected(),
-            "a channel left on Connecting is never rebuilt"
-        );
-        assert_eq!(channel.connection_state(), ConnectionState::Error);
-    }
-
-    #[tokio::test]
-    async fn a_terminal_that_never_authenticates_loses_its_connection() {
-        // Without this bound a peer needs no credential at all to pin a
-        // connection slot open: it just opens a socket and says nothing.
-        let bind = free_port().await;
-        let mut channel = channel_on(&bind);
-        channel.deadlines = ReadDeadlines::new(Duration::from_millis(50), Duration::from_secs(600));
-        channel.connect().await.expect("connect");
-        channel.start_events().await.expect("start events");
-
-        let mut silent = TcpStream::connect(&bind).await.expect("terminal");
-        let mut scratch = [0_u8; 1];
-        let read = timeout(Duration::from_secs(5), silent.read(&mut scratch))
-            .await
-            .expect("silent peer must be dropped at its deadline");
-        assert_eq!(read.expect("read"), 0, "silent peer must see EOF");
-        assert!(
-            channel
-                .diagnostics
-                .last_error()
-                .is_some_and(|error| error.contains("without authenticating")),
-            "an unearned connection slot must be visible to an operator"
-        );
-
-        channel.disconnect().await.expect("disconnect");
-    }
-}
+mod tests;

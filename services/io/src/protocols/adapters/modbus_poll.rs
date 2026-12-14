@@ -189,12 +189,11 @@ fn build_register_segments<'a>(
 }
 
 /// Read a segment of consecutive registers and decode individual points.
-#[allow(clippy::needless_lifetimes)]
-async fn read_register_segment<'a>(
+async fn read_register_segment(
     client: &mut ModbusClientWrapper,
     slave_id: u8,
     function_code: u8,
-    segment: &RegisterSegment<'a>,
+    segment: &RegisterSegment<'_>,
     max_batch_size: u16,
 ) -> std::result::Result<Vec<(u32, DataPoint)>, voltage_modbus::ModbusError> {
     let total_registers = segment.end_address - segment.start_address;

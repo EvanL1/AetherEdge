@@ -108,7 +108,7 @@ pub struct PointBatchDeleteItem {
     pub point_id: u32,
 }
 
-/// Batch operation result
+/// Receipt for an atomic batch. Failed batches return an HTTP error.
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct PointBatchResult {
     /// Total number of operations requested
@@ -116,11 +116,11 @@ pub struct PointBatchResult {
     pub total_operations: usize,
 
     /// Number of successful operations
-    #[schema(example = 8)]
+    #[schema(example = 10)]
     pub succeeded: usize,
 
     /// Number of failed operations
-    #[schema(example = 2)]
+    #[schema(example = 0)]
     pub failed: usize,
 
     /// Statistics per operation type
@@ -158,9 +158,9 @@ pub struct OperationStats {
 pub struct OperationStat {
     #[schema(example = 5)]
     pub total: usize,
-    #[schema(example = 4)]
+    #[schema(example = 5)]
     pub succeeded: usize,
-    #[schema(example = 1)]
+    #[schema(example = 0)]
     pub failed: usize,
 }
 
@@ -191,6 +191,7 @@ pub struct PointBatchError {
 /// - **T/A/C**: scale, offset, data_type
 /// - **A only**: min_value, max_value, step
 #[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PointUpdateRequest {
     /// Point signal name (all types)
     #[schema(example = "DC_Voltage")]
@@ -228,4 +229,21 @@ pub struct PointUpdateRequest {
 
     /// Allowed command increment (A only, must be finite and positive)
     pub step: Option<f64>,
+}
+
+impl PointUpdateRequest {
+    pub(super) fn into_patch(self) -> crate::point_topology::PointPatchMutation {
+        crate::point_topology::PointPatchMutation {
+            signal_name: self.signal_name,
+            description: self.description,
+            unit: self.unit,
+            scale: self.scale,
+            offset: self.offset,
+            data_type: self.data_type,
+            reverse: self.reverse,
+            minimum: self.min_value,
+            maximum: self.max_value,
+            step: self.step,
+        }
+    }
 }

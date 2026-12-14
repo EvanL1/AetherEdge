@@ -75,28 +75,26 @@ async fn create_test_sqlite_pool() -> sqlx::SqlitePool {
     pool
 }
 
-/// Helper: Create in-memory SQLite pool with point tables (including protocol_mappings)
-async fn create_test_sqlite_pool_with_points() -> sqlx::SqlitePool {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-
-    // Use standard io schema from common test utils
-    common::schema::init_io_schema(&pool).await.unwrap();
-
-    pool
+fn test_channel_manager() -> Arc<ChannelManager> {
+    // SAFETY: the fixture provides an initialized SHM writer and an empty route cache.
+    let manager = ChannelManager::new(
+        crate::test_utils::create_test_shm_handle(),
+        crate::test_utils::create_test_routing_cache(),
+    )
+    .expect("initialize test channel manager");
+    Arc::new(manager)
 }
 
-/// Helper: Create API routes over authoritative SHM for testing.
-async fn create_test_api_routes(channel_manager: Arc<ChannelManager>) -> Router {
-    let sqlite_pool = create_test_sqlite_pool().await;
-    create_test_api_with_pool(channel_manager, sqlite_pool).await
+async fn create_test_api_routes() -> Router {
+    create_test_api_with_pool(create_test_sqlite_pool().await).await
+}
+
+async fn create_test_api_with_pool(pool: SqlitePool) -> Router {
+    create_test_api_with_manager(test_channel_manager(), pool).await
 }
 
 /// Helper: Build a Router using a provided in-memory SQLite pool
-async fn create_test_api_with_pool(
+async fn create_test_api_with_manager(
     channel_manager: Arc<ChannelManager>,
     sqlite_pool: SqlitePool,
 ) -> Router {
@@ -353,13 +351,7 @@ async fn recording_channel_router_with_audit(
     audit: Arc<dyn AuditSink>,
 ) -> Router {
     let pool = create_test_sqlite_pool().await;
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
+    let channel_manager = test_channel_manager();
     let application = Arc::new(aether_application::ChannelManagementApplication::new(
         mutator,
         Arc::clone(&audit),
@@ -396,13 +388,7 @@ async fn recording_channel_applications_router(
     audit: Arc<dyn AuditSink>,
 ) -> Router {
     let pool = create_test_sqlite_pool().await;
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
+    let channel_manager = test_channel_manager();
     let channel_management = Arc::new(aether_application::ChannelManagementApplication::new(
         mutator,
         Arc::clone(&audit),
@@ -679,6 +665,14 @@ async fn terminal_audit_failure_stays_accepted_and_is_never_retryable() {
 // Closed-loop Testing Utilities
 // ========================================================================
 
+async fn get_response(app: Router, uri: &str) -> Response<Body> {
+    // SAFETY: test URIs are constants and the router service is infallible.
+    let request = Request::get(uri)
+        .body(Body::empty())
+        .expect("valid test URI");
+    app.oneshot(request).await.expect("infallible router")
+}
+
 /// Extract JSON response body from axum Response
 async fn extract_json(resp: axum::response::Response) -> serde_json::Value {
     use http_body_util::BodyExt;
@@ -712,21 +706,9 @@ fn assert_json_field(json: &serde_json::Value, path: &str, expected: serde_json:
 
 #[tokio::test]
 async fn test_get_service_status_returns_200() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/status")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/status").await;
 
     assert_eq!(response.status(), StatusCode::OK);
     let payload = extract_json(response).await;
@@ -739,21 +721,9 @@ async fn test_get_service_status_returns_200() {
 
 #[tokio::test]
 async fn test_health_check_returns_200_with_initialized_shm() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/health")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/health").await;
 
     assert_eq!(response.status(), StatusCode::OK);
 }
@@ -764,21 +734,9 @@ async fn test_health_check_returns_200_with_initialized_shm() {
 
 #[tokio::test]
 async fn test_get_all_channels_returns_200() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels").await;
 
     assert_eq!(response.status(), StatusCode::OK);
 }
@@ -786,14 +744,7 @@ async fn test_get_all_channels_returns_200() {
 #[tokio::test]
 async fn test_get_all_channels_with_filters() {
     // Seed channels table with two channels of different protocols
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-
-    // Use standard io schema from common test utils
-    common::schema::init_io_schema(&pool).await.unwrap();
+    let pool = create_test_sqlite_pool().await;
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (100, 'Ch100', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
         .await
@@ -803,102 +754,46 @@ async fn test_get_all_channels_with_filters() {
         .await
         .unwrap();
 
-    // Build the protocol factory without external infrastructure.
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Protocol filter
-    let req1 = Request::builder()
-        .uri("/api/channels?protocol=modbus_tcp")
-        .body(Body::empty())
-        .unwrap();
-    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    let resp1 = get_response(app.clone(), "/api/channels?protocol=modbus_tcp").await;
     assert_eq!(resp1.status(), StatusCode::OK);
     let payload = extract_json(resp1).await;
     assert_eq!(payload["data"]["list"][0]["revision"], 1);
 
     // Enabled filter
-    let req2 = Request::builder()
-        .uri("/api/channels?enabled=false")
-        .body(Body::empty())
-        .unwrap();
-    let resp2 = app.clone().oneshot(req2).await.unwrap();
+    let resp2 = get_response(app.clone(), "/api/channels?enabled=false").await;
     assert_eq!(resp2.status(), StatusCode::OK);
 
     // Pagination
-    let req3 = Request::builder()
-        .uri("/api/channels?page=1&page_size=1")
-        .body(Body::empty())
-        .unwrap();
-    let resp3 = app.oneshot(req3).await.unwrap();
+    let resp3 = get_response(app, "/api/channels?page=1&page_size=1").await;
     assert_eq!(resp3.status(), StatusCode::OK);
 }
 
 #[tokio::test]
 async fn test_get_channel_status_invalid_id_returns_400() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels/invalid/status")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels/invalid/status").await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn test_get_channel_status_not_found_returns_404() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels/9999/status")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels/9999/status").await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn test_get_point_info_handler_returns_200() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels/1/T/1")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels/1/T/1").await;
 
     assert_eq!(response.status(), StatusCode::OK);
 }
@@ -909,17 +804,8 @@ async fn test_get_point_info_handler_returns_200() {
 
 #[tokio::test]
 async fn test_create_channel_returns_description() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-
-    // Use simple in-memory DB (channels table only)
     let sqlite_pool = create_test_sqlite_pool().await;
-    let app = create_test_api_with_pool(channel_manager, sqlite_pool).await;
+    let app = create_test_api_with_pool(sqlite_pool).await;
 
     let body = serde_json::json!({
         "name": "Modbus Channel A",
@@ -931,12 +817,10 @@ async fn test_create_channel_returns_description() {
 
     let req = channel_mutation_request("POST", "/api/channels", Some(body));
 
-    use http_body_util::BodyExt as _;
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let v = extract_json(resp).await;
     assert_eq!(v["success"], true);
     assert_eq!(v["data"]["operation"], "create");
     assert_eq!(v["data"]["desired_enabled"], true);
@@ -948,21 +832,7 @@ async fn test_create_channel_returns_description() {
 
 #[tokio::test]
 async fn test_update_channel_returns_description() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-
-    // Use standard io schema from common test utils
-    common::schema::init_io_schema(&pool).await.unwrap();
+    let pool = create_test_sqlite_pool().await;
 
     let config = serde_json::json!({
         "description": "old-desc",
@@ -975,7 +845,7 @@ async fn test_update_channel_returns_description() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Update description
     let body = serde_json::json!({
@@ -983,11 +853,9 @@ async fn test_update_channel_returns_description() {
     });
     let req = channel_mutation_request("PUT", "/api/channels/42", Some(body));
 
-    use http_body_util::BodyExt as _;
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let v = extract_json(resp).await;
     assert_eq!(v["data"]["operation"], "update");
     assert_eq!(v["data"]["description"], "new-desc");
 
@@ -997,29 +865,14 @@ async fn test_update_channel_returns_description() {
         channel_mutation_request_at_revision("PUT", "/api/channels/42", Some(body2), Some("2"));
     let resp2 = app.oneshot(req2).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
-    let bytes2 = resp2.into_body().collect().await.unwrap().to_bytes();
-    let v2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+    let v2 = extract_json(resp2).await;
     assert_eq!(v2["data"]["operation"], "update");
     assert!(v2["data"].get("description").is_none());
 }
 
 #[tokio::test]
 async fn test_enable_disable_preserves_description() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-
-    // Use standard io schema from common test utils
-    common::schema::init_io_schema(&pool).await.unwrap();
+    let pool = create_test_sqlite_pool().await;
     let config = serde_json::json!({
         "description": "keep-me",
         "parameters": {"host": "127.0.0.1", "port": 502}
@@ -1031,16 +884,14 @@ async fn test_enable_disable_preserves_description() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Enable
     let body = serde_json::json!({"enabled": true});
     let req = channel_mutation_request("PUT", "/api/channels/77/enabled", Some(body));
-    use http_body_util::BodyExt as _;
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let v = extract_json(resp).await;
     assert_eq!(v["data"]["desired_enabled"], true);
 
     // Disable
@@ -1053,21 +904,13 @@ async fn test_enable_disable_preserves_description() {
     );
     let resp2 = app.oneshot(req2).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
-    let bytes2 = resp2.into_body().collect().await.unwrap().to_bytes();
-    let v2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+    let v2 = extract_json(resp2).await;
     assert_eq!(v2["data"]["desired_enabled"], false);
 }
 
 #[tokio::test]
 async fn test_grouped_points_unfiltered_and_filtered() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     // Seed a channel and some points
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (9001, 'Ch9001', 'modbus_tcp', 1, '{}')")
@@ -1107,32 +950,21 @@ async fn test_grouped_points_unfiltered_and_filtered() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Unfiltered
-    let req = Request::builder()
-        .uri("/api/channels/9001/points")
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = get_response(app.clone(), "/api/channels/9001/points").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    use http_body_util::BodyExt as _;
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let v = extract_json(resp).await;
     assert_eq!(v["data"]["telemetry"].as_array().unwrap().len(), 2);
     assert_eq!(v["data"]["signal"].as_array().unwrap().len(), 1);
     assert_eq!(v["data"]["control"].as_array().unwrap().len(), 1);
     assert_eq!(v["data"]["adjustment"].as_array().unwrap().len(), 1);
 
     // Filter type=S
-    let req2 = Request::builder()
-        .uri("/api/channels/9001/points?type=S")
-        .body(Body::empty())
-        .unwrap();
-    let resp2 = app.clone().oneshot(req2).await.unwrap();
+    let resp2 = get_response(app.clone(), "/api/channels/9001/points?type=S").await;
     assert_eq!(resp2.status(), StatusCode::OK);
-    let bytes2 = resp2.into_body().collect().await.unwrap().to_bytes();
-    let v2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+    let v2 = extract_json(resp2).await;
     assert_eq!(v2["data"]["telemetry"].as_array().unwrap().len(), 0);
     assert_eq!(v2["data"]["signal"].as_array().unwrap().len(), 1);
     assert_eq!(v2["data"]["control"].as_array().unwrap().len(), 0);
@@ -1141,14 +973,7 @@ async fn test_grouped_points_unfiltered_and_filtered() {
 
 #[tokio::test]
 async fn test_grouped_mappings_unfiltered() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     // Seed channel and points with protocol_mappings
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (9002, 'Ch9002', 'modbus_tcp', 1, '{}')")
@@ -1177,16 +1002,10 @@ async fn test_grouped_mappings_unfiltered() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
-    let req = Request::builder()
-        .uri("/api/channels/9002/mappings")
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let app = create_test_api_with_pool(pool).await;
+    let resp = get_response(app, "/api/channels/9002/mappings").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    use http_body_util::BodyExt as _;
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let v = extract_json(resp).await;
     assert_eq!(v["data"]["telemetry"].as_array().unwrap().len(), 1);
     assert_eq!(v["data"]["signal"].as_array().unwrap().len(), 1);
     assert_eq!(v["data"]["control"].as_array().unwrap().len(), 1);
@@ -1195,21 +1014,7 @@ async fn test_grouped_mappings_unfiltered() {
 
 #[tokio::test]
 async fn test_channel_detail_returns_description() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-
-    // Use standard io schema from common test utils
-    common::schema::init_io_schema(&pool).await.unwrap();
+    let pool = create_test_sqlite_pool().await;
 
     let config = serde_json::json!({"description": "detail-desc", "host": "127.0.0.1"}).to_string();
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (500, 'Ch500', 'modbus_tcp', 1, ?)")
@@ -1218,29 +1023,16 @@ async fn test_channel_detail_returns_description() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
-    let req = Request::builder()
-        .uri("/api/channels/500")
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let app = create_test_api_with_pool(pool).await;
+    let resp = get_response(app, "/api/channels/500").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    use http_body_util::BodyExt as _;
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let v = extract_json(resp).await;
     assert_eq!(v["data"]["description"], "detail-desc");
     assert_eq!(v["data"]["revision"], 1);
 }
 
 #[tokio::test]
 async fn channel_queries_share_the_strict_stored_config_codec() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
     let pool = create_test_sqlite_pool().await;
     let config = serde_json::json!({
         "description": null,
@@ -1258,7 +1050,7 @@ async fn channel_queries_share_the_strict_stored_config_codec() {
     .await
     .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     for path in ["/api/channels", "/api/channels/501", "/api/channels/search"] {
         let response = app
             .clone()
@@ -1290,26 +1082,12 @@ async fn channel_queries_share_the_strict_stored_config_codec() {
 
 #[tokio::test]
 async fn test_delete_channel_ok() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-
-    // Use standard io schema from common test utils
-    common::schema::init_io_schema(&pool).await.unwrap();
+    let pool = create_test_sqlite_pool().await;
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (600, 'Ch600', 'modbus_tcp', 0, '{}')")
         .execute(&pool)
         .await
         .unwrap();
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
     let req = channel_mutation_request("DELETE", "/api/channels/600", None);
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1325,14 +1103,7 @@ async fn test_delete_channel_ok() {
 
 #[tokio::test]
 async fn test_update_mappings_validate_only() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
     // seed channel and telemetry points
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (8001, 'Ch8001', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
@@ -1343,7 +1114,7 @@ async fn test_update_mappings_validate_only() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
     let body = serde_json::json!({
         "mappings": [
             {"point_id": 101, "four_remote": "T", "protocol_data": {"slave_id":1, "function_code":3, "register_address":100}}
@@ -1364,14 +1135,7 @@ async fn test_update_mappings_validate_only() {
 
 #[tokio::test]
 async fn test_update_mappings_replace_persists() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (8002, 'Ch8002', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
         .await
@@ -1381,7 +1145,7 @@ async fn test_update_mappings_replace_persists() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager.clone(), pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     let body = serde_json::json!({
         "mappings": [
             {"point_id": 101, "four_remote": "T", "protocol_data": {"slave_id":1, "function_code":3, "register_address":100}}
@@ -1390,16 +1154,7 @@ async fn test_update_mappings_replace_persists() {
         "reload_channel": false,
         "mode": "replace"
     });
-    let req = Request::builder()
-        .uri("/api/channels/8002/mappings")
-        .method("PUT")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {}", admin_access_token()))
-        .header("x-request-id", TEST_REQUEST_ID)
-        .header("x-aether-confirmed", "true")
-        .header("x-aether-expected-revision", "1")
-        .body(Body::from(body.to_string()))
-        .unwrap();
+    let req = channel_mutation_request("PUT", "/api/channels/8002/mappings", Some(body));
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
@@ -1416,14 +1171,7 @@ async fn test_update_mappings_replace_persists() {
 
 #[tokio::test]
 async fn test_update_mappings_merge_persists() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
     // seed channel and telemetry point with existing mapping
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (8010, 'Ch8010', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
@@ -1434,7 +1182,7 @@ async fn test_update_mappings_merge_persists() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager.clone(), pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     // merge to add register_address
     let body = serde_json::json!({
         "mappings": [
@@ -1444,16 +1192,7 @@ async fn test_update_mappings_merge_persists() {
         "reload_channel": false,
         "mode": "merge"
     });
-    let req = Request::builder()
-        .uri("/api/channels/8010/mappings")
-        .method("PUT")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {}", admin_access_token()))
-        .header("x-request-id", TEST_REQUEST_ID)
-        .header("x-aether-confirmed", "true")
-        .header("x-aether-expected-revision", "1")
-        .body(Body::from(body.to_string()))
-        .unwrap();
+    let req = channel_mutation_request("PUT", "/api/channels/8010/mappings", Some(body));
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
@@ -1471,20 +1210,13 @@ async fn test_update_mappings_merge_persists() {
 
 #[tokio::test]
 async fn test_update_mappings_invalid_four_remote_400() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (8011, 'Ch8011', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
         .await
         .unwrap();
     // No need to insert point, we are testing invalid four_remote
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
     let body = serde_json::json!({
         "mappings": [
             {"point_id": 1, "four_remote": "X", "protocol_data": {"slave_id":1}}
@@ -1505,20 +1237,13 @@ async fn test_update_mappings_invalid_four_remote_400() {
 
 #[tokio::test]
 async fn test_update_mappings_point_not_found_400() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (8012, 'Ch8012', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
         .await
         .unwrap();
     // Tables exist but no matching point 999
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
     let body = serde_json::json!({
         "mappings": [
             {"point_id": 999, "four_remote": "T", "protocol_data": {"slave_id":1}}
@@ -1539,14 +1264,7 @@ async fn test_update_mappings_point_not_found_400() {
 
 #[tokio::test]
 async fn test_update_mappings_invalid_function_code_for_t_400() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (8013, 'Ch8013', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
         .await
@@ -1556,7 +1274,7 @@ async fn test_update_mappings_invalid_function_code_for_t_400() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
     // For T points, function_code 5 is invalid (should be 1/2/3/4)
     let body = serde_json::json!({
         "mappings": [
@@ -1579,28 +1297,14 @@ async fn test_update_mappings_invalid_function_code_for_t_400() {
 #[tokio::test]
 async fn test_reconcile_disabled_channel_without_runtime() {
     // Build sqlite with channels table only and a disabled channel
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-
-    // Use standard io schema from common test utils
-    common::schema::init_io_schema(&pool).await.unwrap();
+    let pool = create_test_sqlite_pool().await;
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (9009, 'Ch9009', 'modbus_tcp', 0, '{\"description\": \"d\"}')")
         .execute(&pool)
         .await
         .unwrap();
 
     // Factory with pools to avoid filesystem DB
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     let req = governed_reconciliation_request("/api/channels/reconcile");
     let resp = app.oneshot(req).await.unwrap();
@@ -1613,32 +1317,14 @@ async fn test_reconcile_disabled_channel_without_runtime() {
 
 #[tokio::test]
 async fn test_get_point_info_invalid_type_400() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
-    let req = Request::builder()
-        .uri("/api/channels/1/X/1")
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let app = create_test_api_routes().await;
+    let resp = get_response(app, "/api/channels/1/X/1").await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn test_grouped_points_filter_c_and_a() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
     // Seed channel and minimal points
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (9101, 'Ch9101', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
@@ -1652,51 +1338,28 @@ async fn test_grouped_points_filter_c_and_a() {
         .execute(&pool)
         .await
         .unwrap();
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Filter C
-    let req_c = Request::builder()
-        .uri("/api/channels/9101/points?type=C")
-        .body(Body::empty())
-        .unwrap();
-    let resp_c = app.clone().oneshot(req_c).await.unwrap();
+    let resp_c = get_response(app.clone(), "/api/channels/9101/points?type=C").await;
     assert_eq!(resp_c.status(), StatusCode::OK);
-    use http_body_util::BodyExt as _;
-    let bytes_c = resp_c.into_body().collect().await.unwrap().to_bytes();
-    let v_c: serde_json::Value = serde_json::from_slice(&bytes_c).unwrap();
+    let v_c = extract_json(resp_c).await;
     assert_eq!(v_c["data"]["control"].as_array().unwrap().len(), 1);
     assert_eq!(v_c["data"]["telemetry"].as_array().unwrap().len(), 0);
 
     // Filter A
-    let req_a = Request::builder()
-        .uri("/api/channels/9101/points?type=A")
-        .body(Body::empty())
-        .unwrap();
-    let resp_a = app.oneshot(req_a).await.unwrap();
+    let resp_a = get_response(app, "/api/channels/9101/points?type=A").await;
     assert_eq!(resp_a.status(), StatusCode::OK);
-    let bytes_a = resp_a.into_body().collect().await.unwrap().to_bytes();
-    let v_a: serde_json::Value = serde_json::from_slice(&bytes_a).unwrap();
+    let v_a = extract_json(resp_a).await;
     assert_eq!(v_a["data"]["adjustment"].as_array().unwrap().len(), 1);
     assert_eq!(v_a["data"]["signal"].as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]
 async fn test_get_channel_status_valid_id() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels/1001/status")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels/1001/status").await;
 
     // Should return 404 since channel doesn't exist, but ID format is valid
     assert!(response.status() == StatusCode::NOT_FOUND || response.status() == StatusCode::OK);
@@ -1903,14 +1566,7 @@ async fn channel_control_terminal_audit_failure_is_accepted_and_sanitized() {
 
 #[tokio::test]
 async fn test_api_routes_with_shm() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let _app = create_test_api_routes(channel_manager).await;
+    let _app = create_test_api_routes().await;
     // Basic test to ensure the SHM-only route graph compiles.
     // Test passes if code compiles
 }
@@ -1930,7 +1586,7 @@ async fn create_channel_without_enabled_stays_disabled_and_has_no_runtime() {
         )
         .unwrap(),
     );
-    let app = create_test_api_with_pool(Arc::clone(&channel_manager), pool.clone()).await;
+    let app = create_test_api_with_manager(Arc::clone(&channel_manager), pool.clone()).await;
     let request = channel_mutation_request(
         "POST",
         "/api/channels",
@@ -1970,7 +1626,7 @@ async fn create_enabled_physical_channel_reports_degraded_when_device_is_unavail
         )
         .unwrap(),
     );
-    let app = create_test_api_with_pool(Arc::clone(&channel_manager), pool.clone()).await;
+    let app = create_test_api_with_manager(Arc::clone(&channel_manager), pool.clone()).await;
     let request = channel_mutation_request(
         "POST",
         "/api/channels",
@@ -2003,14 +1659,7 @@ async fn create_enabled_physical_channel_reports_degraded_when_device_is_unavail
 
 #[tokio::test]
 async fn test_create_channel_handler_returns_response() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
     let mut params = HashMap::new();
     params.insert("host".to_string(), serde_json::json!("127.0.0.1"));
@@ -2044,21 +1693,9 @@ async fn test_create_channel_handler_returns_response() {
 
 #[tokio::test]
 async fn test_get_channel_detail_handler() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels/1001")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels/1001").await;
 
     // Should return 404 (not found) or 200 (if channel exists)
     assert!(response.status() == StatusCode::NOT_FOUND || response.status() == StatusCode::OK);
@@ -2066,14 +1703,7 @@ async fn test_get_channel_detail_handler() {
 
 #[tokio::test]
 async fn test_update_channel_handler() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
     let mut params = HashMap::new();
     params.insert("timeout".to_string(), serde_json::json!(5000));
@@ -2104,14 +1734,7 @@ async fn test_update_channel_handler() {
 
 #[tokio::test]
 async fn test_delete_channel_handler() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
     let request = channel_mutation_request("DELETE", "/api/channels/1001", None);
 
@@ -2132,21 +1755,9 @@ async fn test_delete_channel_handler() {
 
 #[tokio::test]
 async fn test_get_channel_points_handler() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels/1001/points")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels/1001/points").await;
 
     // Should return 200 (success) or 404 (not found)
     assert!(response.status() == StatusCode::OK || response.status() == StatusCode::NOT_FOUND);
@@ -2154,21 +1765,9 @@ async fn test_get_channel_points_handler() {
 
 #[tokio::test]
 async fn test_get_channel_points_with_type_filter() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels/1001/points?type=T")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels/1001/points?type=T").await;
 
     // Should return 200 (success) or 404 (not found)
     assert!(response.status() == StatusCode::OK || response.status() == StatusCode::NOT_FOUND);
@@ -2176,21 +1775,9 @@ async fn test_get_channel_points_with_type_filter() {
 
 #[tokio::test]
 async fn test_get_channel_mappings_handler() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels/1001/mappings")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels/1001/mappings").await;
 
     // Should return 200 (success) or 404 (not found) or 500 (error)
     assert!(
@@ -2210,14 +1797,7 @@ async fn test_get_channel_mappings_handler() {
 
 #[tokio::test]
 async fn test_set_channel_enabled_handler() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
     let request_body = crate::api::dto::ChannelEnabledRequest { enabled: true };
 
@@ -2239,14 +1819,7 @@ async fn test_set_channel_enabled_handler() {
 
 #[tokio::test]
 async fn test_set_channel_disabled() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
     let request_body = crate::api::dto::ChannelEnabledRequest { enabled: false };
 
@@ -2272,64 +1845,28 @@ async fn test_set_channel_disabled() {
 
 #[tokio::test]
 async fn test_get_all_channels_with_pagination() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels?page=1&page_size=10")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels?page=1&page_size=10").await;
 
     assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
 async fn test_get_all_channels_with_filter() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
-    let request = Request::builder()
-        .uri("/api/channels?protocol=modbus_tcp&enabled=true")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels?protocol=modbus_tcp&enabled=true").await;
 
     assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
 async fn test_get_all_channels_large_page_size() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
     // Test page_size exceeding maximum (should be clamped to 100)
-    let request = Request::builder()
-        .uri("/api/channels?page=1&page_size=500")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = get_response(app, "/api/channels?page=1&page_size=500").await;
 
     assert_eq!(response.status(), StatusCode::OK);
 }
@@ -2343,14 +1880,7 @@ async fn test_get_all_channels_large_page_size() {
 /// Tests complete data flow from POST to persistence to retrieval
 #[tokio::test]
 async fn test_create_channel_full_closed_loop() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
     // Step 1: POST - Create channel with full configuration
     let create_body = serde_json::json!({
@@ -2376,12 +1906,7 @@ async fn test_create_channel_full_closed_loop() {
     );
 
     // Step 2: GET - Read back channel details
-    let get_req = Request::builder()
-        .uri("/api/channels/2001")
-        .body(Body::empty())
-        .unwrap();
-
-    let get_resp = app.oneshot(get_req).await.unwrap();
+    let get_resp = get_response(app, "/api/channels/2001").await;
     assert_eq!(
         get_resp.status(),
         StatusCode::OK,
@@ -2413,14 +1938,7 @@ async fn test_create_channel_full_closed_loop() {
 /// Tests that updates are properly persisted and retrievable
 #[tokio::test]
 async fn test_update_channel_full_closed_loop() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
     // Step 1: Create initial channel
     let create_body = serde_json::json!({
@@ -2459,12 +1977,7 @@ async fn test_update_channel_full_closed_loop() {
     );
 
     // Step 3: GET updated channel and verify changes
-    let get_req = Request::builder()
-        .uri("/api/channels/2002")
-        .body(Body::empty())
-        .unwrap();
-
-    let get_resp = app.oneshot(get_req).await.unwrap();
+    let get_resp = get_response(app, "/api/channels/2002").await;
     assert_eq!(get_resp.status(), StatusCode::OK);
 
     let json = extract_json(get_resp).await;
@@ -2488,14 +2001,7 @@ async fn test_update_channel_full_closed_loop() {
 /// Verifies that deleted channels are no longer accessible
 #[tokio::test]
 async fn test_delete_channel_closed_loop() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let app = create_test_api_routes(channel_manager).await;
+    let app = create_test_api_routes().await;
 
     // Step 1: POST - Create channel
     let create_body = serde_json::json!({
@@ -2521,12 +2027,7 @@ async fn test_delete_channel_closed_loop() {
     );
 
     // Step 2: GET - Verify channel exists
-    let get_req1 = Request::builder()
-        .uri("/api/channels/3001")
-        .body(Body::empty())
-        .unwrap();
-
-    let get_resp1 = app.clone().oneshot(get_req1).await.unwrap();
+    let get_resp1 = get_response(app.clone(), "/api/channels/3001").await;
     assert_eq!(
         get_resp1.status(),
         StatusCode::OK,
@@ -2544,12 +2045,7 @@ async fn test_delete_channel_closed_loop() {
     );
 
     // Step 4: GET - Verify channel no longer exists (404)
-    let get_req2 = Request::builder()
-        .uri("/api/channels/3001")
-        .body(Body::empty())
-        .unwrap();
-
-    let get_resp2 = app.oneshot(get_req2).await.unwrap();
+    let get_resp2 = get_response(app, "/api/channels/3001").await;
     assert_eq!(
         get_resp2.status(),
         StatusCode::NOT_FOUND,
@@ -2563,14 +2059,7 @@ async fn test_delete_channel_closed_loop() {
 
 #[tokio::test]
 async fn test_get_point_mapping_with_type_telemetry_success() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     // Insert channel
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (1000, 'TestChannel', 'modbus_tcp', 1, '{}')")
@@ -2585,22 +2074,13 @@ async fn test_get_point_mapping_with_type_telemetry_success() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Request mapping for telemetry point
-    let req = Request::builder()
-        .uri("/api/channels/1000/T/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = get_response(app, "/api/channels/1000/T/points/1/mapping").await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Parse response body
-    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let response = extract_json(resp).await;
 
     assert_eq!(response["success"], true);
     assert_eq!(response["data"]["point_id"], 1);
@@ -2613,14 +2093,7 @@ async fn test_get_point_mapping_with_type_telemetry_success() {
 
 #[tokio::test]
 async fn test_get_point_mapping_with_type_signal_success() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (1001, 'TestChannel', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
@@ -2634,20 +2107,12 @@ async fn test_get_point_mapping_with_type_signal_success() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
-    let req = Request::builder()
-        .uri("/api/channels/1001/S/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = get_response(app, "/api/channels/1001/S/points/1/mapping").await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let response = extract_json(resp).await;
 
     assert_eq!(response["success"], true);
     assert_eq!(response["data"]["point_id"], 1);
@@ -2658,14 +2123,7 @@ async fn test_get_point_mapping_with_type_signal_success() {
 
 #[tokio::test]
 async fn test_get_point_mapping_with_type_control_success() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (1002, 'TestChannel', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
@@ -2679,20 +2137,12 @@ async fn test_get_point_mapping_with_type_control_success() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
-    let req = Request::builder()
-        .uri("/api/channels/1002/C/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = get_response(app, "/api/channels/1002/C/points/1/mapping").await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let response = extract_json(resp).await;
 
     assert_eq!(response["success"], true);
     assert_eq!(response["data"]["point_id"], 1);
@@ -2703,14 +2153,7 @@ async fn test_get_point_mapping_with_type_control_success() {
 
 #[tokio::test]
 async fn test_get_point_mapping_with_type_adjustment_success() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (1003, 'TestChannel', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
@@ -2724,20 +2167,12 @@ async fn test_get_point_mapping_with_type_adjustment_success() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
-    let req = Request::builder()
-        .uri("/api/channels/1003/A/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = get_response(app, "/api/channels/1003/A/points/1/mapping").await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let response = extract_json(resp).await;
 
     assert_eq!(response["success"], true);
     assert_eq!(response["data"]["point_id"], 1);
@@ -2748,35 +2183,20 @@ async fn test_get_point_mapping_with_type_adjustment_success() {
 
 #[tokio::test]
 async fn test_get_point_mapping_with_invalid_type_returns_400() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (1004, 'TestChannel', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Use invalid four-remote type 'X'
-    let req = Request::builder()
-        .uri("/api/channels/1004/X/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = get_response(app, "/api/channels/1004/X/points/1/mapping").await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let response = extract_json(resp).await;
 
     assert_eq!(response["success"], false);
     assert!(
@@ -2789,30 +2209,15 @@ async fn test_get_point_mapping_with_invalid_type_returns_400() {
 
 #[tokio::test]
 async fn test_get_point_mapping_channel_not_found_returns_404() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Request non-existent channel 9999
-    let req = Request::builder()
-        .uri("/api/channels/9999/T/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = get_response(app, "/api/channels/9999/T/points/1/mapping").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let response = extract_json(resp).await;
 
     assert_eq!(response["success"], false);
     assert!(
@@ -2825,14 +2230,7 @@ async fn test_get_point_mapping_channel_not_found_returns_404() {
 
 #[tokio::test]
 async fn test_get_point_mapping_point_not_found_returns_404() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (1005, 'TestChannel', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
@@ -2840,20 +2238,12 @@ async fn test_get_point_mapping_point_not_found_returns_404() {
         .unwrap();
 
     // Channel exists but point 999 does not
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
-    let req = Request::builder()
-        .uri("/api/channels/1005/T/points/999/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = get_response(app, "/api/channels/1005/T/points/999/mapping").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let response = extract_json(resp).await;
 
     assert_eq!(response["success"], false);
     assert!(
@@ -2868,14 +2258,7 @@ async fn test_get_point_mapping_point_not_found_returns_404() {
 /// Tests that database changes are immediately reflected in API responses
 #[tokio::test]
 async fn test_get_point_mapping_reflects_database_changes() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     // Step 1: Initialize - Create channel and point
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (2000, 'ClosedLoopTest', 'modbus_tcp', 1, '{}')")
@@ -2889,21 +2272,13 @@ async fn test_get_point_mapping_reflects_database_changes() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
 
     // Step 2: First read - Baseline
-    let req1 = Request::builder()
-        .uri("/api/channels/2000/T/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    let resp1 = get_response(app.clone(), "/api/channels/2000/T/points/1/mapping").await;
     assert_eq!(resp1.status(), StatusCode::OK);
 
-    let body_bytes1 = axum::body::to_bytes(resp1.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response1: serde_json::Value = serde_json::from_slice(&body_bytes1).unwrap();
+    let response1 = extract_json(resp1).await;
 
     // Verify baseline value
     assert_eq!(
@@ -2918,18 +2293,10 @@ async fn test_get_point_mapping_reflects_database_changes() {
         .unwrap();
 
     // Step 4: Second read - Verify modification
-    let req2 = Request::builder()
-        .uri("/api/channels/2000/T/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp2 = app.clone().oneshot(req2).await.unwrap();
+    let resp2 = get_response(app.clone(), "/api/channels/2000/T/points/1/mapping").await;
     assert_eq!(resp2.status(), StatusCode::OK);
 
-    let body_bytes2 = axum::body::to_bytes(resp2.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response2: serde_json::Value = serde_json::from_slice(&body_bytes2).unwrap();
+    let response2 = extract_json(resp2).await;
 
     // ✅ Critical assertion: Modified value is reflected
     assert_eq!(
@@ -2944,18 +2311,10 @@ async fn test_get_point_mapping_reflects_database_changes() {
         .unwrap();
 
     // Step 6: Third read - Verify restoration
-    let req3 = Request::builder()
-        .uri("/api/channels/2000/T/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp3 = app.oneshot(req3).await.unwrap();
+    let resp3 = get_response(app, "/api/channels/2000/T/points/1/mapping").await;
     assert_eq!(resp3.status(), StatusCode::OK);
 
-    let body_bytes3 = axum::body::to_bytes(resp3.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response3: serde_json::Value = serde_json::from_slice(&body_bytes3).unwrap();
+    let response3 = extract_json(resp3).await;
 
     // ✅ Closed loop complete: Value restored to original
     assert_eq!(
@@ -2966,14 +2325,7 @@ async fn test_get_point_mapping_reflects_database_changes() {
 
 #[tokio::test]
 async fn test_get_point_mapping_null_mappings_returns_empty_object() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (3000, 'TestChannel', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
@@ -2986,20 +2338,12 @@ async fn test_get_point_mapping_null_mappings_returns_empty_object() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
-    let req = Request::builder()
-        .uri("/api/channels/3000/T/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = get_response(app, "/api/channels/3000/T/points/1/mapping").await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let response = extract_json(resp).await;
 
     assert_eq!(response["success"], true);
     assert_eq!(response["data"]["point_id"], 1);
@@ -3011,14 +2355,7 @@ async fn test_get_point_mapping_null_mappings_returns_empty_object() {
 
 #[tokio::test]
 async fn test_get_point_mapping_type_case_insensitive() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     sqlx::query("INSERT INTO channels (channel_id, name, protocol, enabled, config) VALUES (3001, 'TestChannel', 'modbus_tcp', 1, '{}')")
         .execute(&pool)
@@ -3031,35 +2368,19 @@ async fn test_get_point_mapping_type_case_insensitive() {
         .await
         .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Test lowercase 't'
-    let req_lower = Request::builder()
-        .uri("/api/channels/3001/t/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp_lower = app.clone().oneshot(req_lower).await.unwrap();
+    let resp_lower = get_response(app.clone(), "/api/channels/3001/t/points/1/mapping").await;
     assert_eq!(resp_lower.status(), StatusCode::OK);
 
-    let body_bytes_lower = axum::body::to_bytes(resp_lower.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response_lower: serde_json::Value = serde_json::from_slice(&body_bytes_lower).unwrap();
+    let response_lower = extract_json(resp_lower).await;
 
     // Test uppercase 'T'
-    let req_upper = Request::builder()
-        .uri("/api/channels/3001/T/points/1/mapping")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp_upper = app.oneshot(req_upper).await.unwrap();
+    let resp_upper = get_response(app, "/api/channels/3001/T/points/1/mapping").await;
     assert_eq!(resp_upper.status(), StatusCode::OK);
 
-    let body_bytes_upper = axum::body::to_bytes(resp_upper.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response_upper: serde_json::Value = serde_json::from_slice(&body_bytes_upper).unwrap();
+    let response_upper = extract_json(resp_upper).await;
 
     // Both should return the same data
     assert_eq!(
@@ -3085,14 +2406,7 @@ async fn test_get_point_mapping_type_case_insensitive() {
 /// normalization → storage → GET with properly typed JSON numbers.
 #[tokio::test]
 async fn test_protocol_data_type_normalization_closed_loop() {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
+    let pool = create_test_sqlite_pool().await;
 
     // Create test channel
     sqlx::query(
@@ -3122,7 +2436,7 @@ async fn test_protocol_data_type_normalization_closed_loop() {
     .await
     .unwrap();
 
-    let app = create_test_api_with_pool(channel_manager, pool).await;
+    let app = create_test_api_with_pool(pool).await;
 
     // Test 1: PUT with STRING types (simulate CSV import or user input)
     let put_body = json!({
@@ -3169,18 +2483,10 @@ async fn test_protocol_data_type_normalization_closed_loop() {
     assert_eq!(put_resp.status(), StatusCode::OK);
 
     // Test 2: GET and verify types are NUMBERS
-    let get_req = Request::builder()
-        .uri("/api/channels/4001/mappings")
-        .body(Body::empty())
-        .unwrap();
-
-    let get_resp = app.oneshot(get_req).await.unwrap();
+    let get_resp = get_response(app, "/api/channels/4001/mappings").await;
     assert_eq!(get_resp.status(), StatusCode::OK);
 
-    let body_bytes = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let response = extract_json(get_resp).await;
 
     // Verify telemetry point (T)
     let telemetry = &response["data"]["telemetry"][0]["protocol_data"];
@@ -3235,31 +2541,12 @@ async fn test_protocol_data_type_normalization_closed_loop() {
 
 /// Helper: Create a test app with a shared SQLite pool for template tests
 async fn create_template_test_app() -> (Router, SqlitePool) {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    let pool = create_test_sqlite_pool_with_points().await;
-    let app = create_test_api_with_pool(channel_manager, pool.clone()).await;
+    let pool = create_test_sqlite_pool().await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     (app, pool)
 }
 
-/// Helper: Rebuild the router from the same pool (since oneshot consumes the router)
-async fn rebuild_template_app(pool: SqlitePool) -> Router {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    create_test_api_with_pool(channel_manager, pool).await
-}
-
-/// Helper: Send a JSON POST request and return the response
+/// Send a JSON request to a template endpoint.
 async fn send_json_request(
     app: Router,
     method: &str,
@@ -3268,13 +2555,8 @@ async fn send_json_request(
 ) -> Response<Body> {
     let mut builder = Request::builder()
         .uri(uri)
+        .method(method)
         .header("content-type", "application/json");
-    builder = match method {
-        "POST" => builder.method("POST"),
-        "PUT" => builder.method("PUT"),
-        "DELETE" => builder.method("DELETE"),
-        _ => builder.method("GET"),
-    };
     if method != "GET" {
         builder = builder
             .header("authorization", format!("Bearer {}", admin_access_token()))
@@ -3285,13 +2567,12 @@ async fn send_json_request(
             .header("x-request-id", TEST_REQUEST_ID)
             .header("x-aether-expected-revision", "1");
     }
-
-    let body = match body {
-        Some(json) => Body::from(serde_json::to_string(&json).unwrap()),
-        None => Body::empty(),
-    };
-
-    app.oneshot(builder.body(body).unwrap()).await.unwrap()
+    // SAFETY: methods and paths are controlled by the test fixture.
+    let request = builder
+        .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+        .expect("valid template request");
+    // SAFETY: axum routers have an Infallible error type.
+    app.oneshot(request).await.expect("infallible router")
 }
 
 struct WriteCaller {
@@ -3331,14 +2612,7 @@ async fn send_as(
 }
 
 async fn template_app_with_audit(pool: SqlitePool, audit: Arc<dyn AuditSink>) -> Router {
-    let channel_manager = Arc::new(
-        ChannelManager::new(
-            crate::test_utils::create_test_shm_handle(),
-            crate::test_utils::create_test_routing_cache(),
-        )
-        .unwrap(),
-    );
-    create_test_api_with_audit(channel_manager, pool, audit).await
+    create_test_api_with_audit(test_channel_manager(), pool, audit).await
 }
 
 async fn seeded_template(pool: &SqlitePool) -> i64 {
@@ -3346,7 +2620,7 @@ async fn seeded_template(pool: &SqlitePool) -> i64 {
         "name": "Seed", "protocol": "modbus_tcp",
         "points_snapshot": {}, "mappings_snapshot": {}
     });
-    let app = rebuild_template_app(pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     let seeded = send_json_request(app, "POST", "/api/templates", Some(template)).await;
     assert_eq!(seeded.status(), StatusCode::OK);
     extract_json(seeded).await["data"]["template_id"]
@@ -3434,7 +2708,7 @@ async fn writes_outside_the_command_boundary_require_confirmation() {
         confirmed: false,
     };
     for (method, uri, body) in &writes_without_an_application_command(id) {
-        let app = rebuild_template_app(pool.clone()).await;
+        let app = create_test_api_with_pool(pool.clone()).await;
         let response = send_as(app, method, uri, &unconfirmed, body.clone()).await;
         assert_eq!(
             response.status(),
@@ -3560,7 +2834,7 @@ async fn an_applied_template_is_named_in_the_provision_audit() {
             "telemetry": [{"point_id": 1, "signal_name": "v", "protocol_data": {"register_address": 0, "slave_id": 1, "function_code": 3}}]
         }
     });
-    let app = rebuild_template_app(pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     let created = send_json_request(app, "POST", "/api/templates", Some(template)).await;
     let id = extract_json(created).await["data"]["template_id"]
         .as_i64()
@@ -3690,7 +2964,7 @@ async fn test_create_template_manually() {
     assert!(json["data"]["template_id"].as_i64().unwrap() > 0);
 
     // Verify it shows up in list
-    let app2 = rebuild_template_app(pool).await;
+    let app2 = create_test_api_with_pool(pool).await;
     let resp2 = send_json_request(app2, "GET", "/api/templates", None).await;
     let json2 = extract_json(resp2).await;
     assert_eq!(json2["data"].as_array().unwrap().len(), 1);
@@ -3712,7 +2986,7 @@ async fn test_create_template_duplicate_name_returns_409() {
     assert_eq!(resp.status(), StatusCode::OK);
 
     // Second create with same name
-    let app2 = rebuild_template_app(pool).await;
+    let app2 = create_test_api_with_pool(pool).await;
     let resp2 = send_json_request(app2, "POST", "/api/templates", Some(body)).await;
     assert_eq!(resp2.status(), StatusCode::CONFLICT);
 }
@@ -3740,7 +3014,7 @@ async fn test_get_template_detail() {
     let created = extract_json(resp).await;
     let template_id = created["data"]["template_id"].as_i64().unwrap();
 
-    let app2 = rebuild_template_app(pool).await;
+    let app2 = create_test_api_with_pool(pool).await;
     let resp2 = send_json_request(
         app2,
         "GET",
@@ -3772,7 +3046,7 @@ async fn test_update_template() {
     let template_id = created["data"]["template_id"].as_i64().unwrap();
 
     // Update name
-    let app2 = rebuild_template_app(pool.clone()).await;
+    let app2 = create_test_api_with_pool(pool.clone()).await;
     let update_body = json!({ "name": "After Update" });
     let resp2 = send_json_request(
         app2,
@@ -3784,7 +3058,7 @@ async fn test_update_template() {
     assert_eq!(resp2.status(), StatusCode::OK);
 
     // Verify updated
-    let app3 = rebuild_template_app(pool).await;
+    let app3 = create_test_api_with_pool(pool).await;
     let resp3 = send_json_request(
         app3,
         "GET",
@@ -3821,7 +3095,7 @@ async fn test_delete_template() {
     let template_id = created["data"]["template_id"].as_i64().unwrap();
 
     // Delete
-    let app2 = rebuild_template_app(pool.clone()).await;
+    let app2 = create_test_api_with_pool(pool.clone()).await;
     let resp2 = send_json_request(
         app2,
         "DELETE",
@@ -3832,7 +3106,7 @@ async fn test_delete_template() {
     assert_eq!(resp2.status(), StatusCode::OK);
 
     // Verify gone
-    let app3 = rebuild_template_app(pool).await;
+    let app3 = create_test_api_with_pool(pool).await;
     let resp3 = send_json_request(
         app3,
         "GET",
@@ -3865,7 +3139,7 @@ async fn test_list_templates_filter_by_protocol() {
     send_json_request(app, "POST", "/api/templates", Some(body1)).await;
 
     // Create another protocol template
-    let app2 = rebuild_template_app(pool.clone()).await;
+    let app2 = create_test_api_with_pool(pool.clone()).await;
     let body2 = json!({
         "name": "GPIO Template",
         "protocol": "gpio",
@@ -3875,14 +3149,14 @@ async fn test_list_templates_filter_by_protocol() {
     send_json_request(app2, "POST", "/api/templates", Some(body2)).await;
 
     // Filter by modbus_tcp
-    let app3 = rebuild_template_app(pool.clone()).await;
+    let app3 = create_test_api_with_pool(pool.clone()).await;
     let resp = send_json_request(app3, "GET", "/api/templates?protocol=modbus_tcp", None).await;
     let json = extract_json(resp).await;
     assert_eq!(json["data"].as_array().unwrap().len(), 1);
     assert_eq!(json["data"][0]["protocol"], "modbus_tcp");
 
     // Filter by gpio
-    let app4 = rebuild_template_app(pool).await;
+    let app4 = create_test_api_with_pool(pool).await;
     let resp2 = send_json_request(app4, "GET", "/api/templates?protocol=gpio", None).await;
     let json2 = extract_json(resp2).await;
     assert_eq!(json2["data"].as_array().unwrap().len(), 1);
@@ -3957,7 +3231,7 @@ async fn test_create_template_from_channel() {
     .await
     .unwrap();
 
-    let app = rebuild_template_app(pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     let body = json!({
         "name": "From Channel Template",
         "description": "Snapshot from PCS#1"
@@ -4009,7 +3283,7 @@ async fn test_apply_template_to_channel() {
     .unwrap();
 
     // Create a template first
-    let app = rebuild_template_app(pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     let create_body = json!({
         "name": "Apply Test Template",
         "protocol": "modbus_tcp",
@@ -4027,7 +3301,7 @@ async fn test_apply_template_to_channel() {
     let template_id = created["data"]["template_id"].as_i64().unwrap();
 
     // Apply template to channel
-    let app2 = rebuild_template_app(pool.clone()).await;
+    let app2 = create_test_api_with_pool(pool.clone()).await;
     let apply_body = json!({ "clear_existing": true });
     let resp2 = send_json_request(
         app2,
@@ -4078,7 +3352,7 @@ async fn test_apply_template_protocol_mismatch() {
     .unwrap();
 
     // Create modbus template
-    let app = rebuild_template_app(pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     let body = json!({
         "name": "Modbus Only",
         "protocol": "modbus_tcp",
@@ -4090,7 +3364,7 @@ async fn test_apply_template_protocol_mismatch() {
     let template_id = created["data"]["template_id"].as_i64().unwrap();
 
     // Apply modbus template to gpio channel → should fail
-    let app2 = rebuild_template_app(pool).await;
+    let app2 = create_test_api_with_pool(pool).await;
     let apply_body = json!({ "clear_existing": false });
     let resp2 = send_json_request(
         app2,
@@ -4119,7 +3393,7 @@ async fn test_apply_template_not_found() {
     .await
     .unwrap();
 
-    let app = rebuild_template_app(pool).await;
+    let app = create_test_api_with_pool(pool).await;
     let apply_body = json!({ "clear_existing": false });
     let resp = send_json_request(
         app,
@@ -4149,7 +3423,7 @@ async fn test_apply_template_with_slave_id_override() {
     .unwrap();
 
     // Create template with slave_id in mapping
-    let app = rebuild_template_app(pool.clone()).await;
+    let app = create_test_api_with_pool(pool.clone()).await;
     let body = json!({
         "name": "Override Template",
         "protocol": "modbus_tcp",
@@ -4165,7 +3439,7 @@ async fn test_apply_template_with_slave_id_override() {
     let template_id = created["data"]["template_id"].as_i64().unwrap();
 
     // Apply with slave_id_override = 42
-    let app2 = rebuild_template_app(pool.clone()).await;
+    let app2 = create_test_api_with_pool(pool.clone()).await;
     let apply_body = json!({ "clear_existing": true, "slave_id_override": 42 });
     let resp2 = send_json_request(
         app2,

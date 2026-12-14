@@ -4,6 +4,80 @@ use std::net::IpAddr;
 
 use anyhow::{Context, Result, bail};
 
+// Keep each domain's methods on a distinct type while sharing the HTTP setup.
+// Only the uplink client historically strips trailing slashes.
+macro_rules! service_client {
+    ($name:ident $(, trim_end_matches($suffix:literal))?) => {
+        pub(crate) struct $name {
+            client: reqwest::Client,
+            base_url: String,
+            access_token: Option<String>,
+        }
+
+        impl $name {
+            pub(crate) fn new(base_url: &str) -> anyhow::Result<Self> {
+                Self::from_token(base_url, $crate::transport_security::access_token_from_env())
+            }
+
+            fn from_token(base_url: &str, access_token: Option<String>) -> anyhow::Result<Self> {
+                Ok(Self {
+                    client: $crate::gateway_client::client(base_url)?,
+                    base_url: base_url$(.trim_end_matches($suffix))?.to_owned(),
+                    access_token,
+                })
+            }
+
+            #[cfg(test)]
+            pub(crate) fn with_access_token(base_url: &str, token: &str) -> anyhow::Result<Self> {
+                Self::from_token(base_url, Some(token.to_owned()))
+            }
+
+            fn apply_auth(&self, request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::RequestBuilder> {
+                $crate::transport_security::apply_auth(&self.base_url, self.access_token.as_deref(), request)
+            }
+        }
+    };
+}
+pub(crate) use service_client;
+
+pub(crate) fn access_token_from_env() -> Option<String> {
+    std::env::var("AETHER_ACCESS_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty() && value.trim() == value)
+}
+
+/// Leave anonymous requests unchanged. Validate transport before attaching a token.
+pub(crate) fn apply_auth(
+    base_url: &str,
+    token: Option<&str>,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::RequestBuilder> {
+    let Some(token) = token else {
+        return Ok(request);
+    };
+    require_secure_bearer_transport(base_url)?;
+    Ok(request.bearer_auth(token))
+}
+
+/// Check transport first, even if the environment contains no token.
+pub(crate) fn require_access_token<'a>(
+    base_url: &str,
+    token: Option<&'a str>,
+    operation: &str,
+) -> Result<&'a str> {
+    require_secure_bearer_transport(base_url)?;
+    token.ok_or_else(|| anyhow::anyhow!(
+        "{operation} requires AETHER_ACCESS_TOKEN from an authenticated Admin or Engineer session"
+    ))
+}
+
+/// Call only after the operation has validated explicit confirmation.
+pub(crate) fn confirmed_request(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    request
+        .header("x-request-id", uuid::Uuid::new_v4().to_string())
+        .header("x-aether-confirmed", "true")
+}
+
 /// Refuses to attach a Bearer credential to remote plaintext HTTP.
 ///
 /// Direct service ports are loopback interfaces. A remote command must use a

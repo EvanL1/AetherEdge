@@ -113,34 +113,25 @@ impl fmt::Display for M2CTarget {
 // Parsing helpers
 // ============================================================================
 
-/// Parse C2M target from string "instance_id:M:point_id"
+/// Parse a three-part route without allocating a temporary vector.
+fn route_parts(s: &str) -> Option<(u32, &str, u32)> {
+    let (id, rest) = s.split_once(':')?;
+    let (kind, point) = rest.split_once(':')?;
+    Some((id.parse().ok()?, kind, point.parse().ok()?))
+}
+
 fn parse_c2m_target(s: &str) -> Option<C2MTarget> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let instance_id = parts[0].parse().ok()?;
-    // parts[1] should be "M" - we ignore it as it's always M for C2M
-    let point_id = parts[2].parse().ok()?;
+    // Preserve the legacy instance marker behavior.
+    let (instance_id, _, point_id) = route_parts(s)?;
     Some(C2MTarget {
         instance_id,
         point_id,
     })
 }
 
-/// Parse channel point target from string "channel_id:type:point_id"
-///
-/// Used for both C2C and M2C targets (which have identical field structure).
-/// Callers construct the specific target type from the returned tuple.
-fn parse_channel_point(s: &str) -> Option<(u32, PointKind, u32)> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let id = parts[0].parse().ok()?;
-    let point_type = parse_point_type(parts[1])?;
-    let point_id = parts[2].parse().ok()?;
-    Some((id, point_type, point_id))
+fn parse_channel_point(s: &str) -> Option<StructuredRouteKey> {
+    let (id, kind, point) = route_parts(s)?;
+    Some((id, parse_point_type(kind)?, point))
 }
 
 /// Parse a C2C value string. Accepts `"ch:type:point"` (identity transform)
@@ -210,125 +201,57 @@ pub type StructuredRouteKey = (u32, PointKind, u32);
 /// Format: (instance_id, point_type, point_id)
 pub type StructuredM2CKey = (u32, PointKind, u32);
 
-/// Parse route key string "id:type:point_id" into structured key
-#[inline]
-fn parse_route_key(s: &str) -> Option<StructuredRouteKey> {
-    // A route key and a channel:point target share the `"ch:type:point"` wire
-    // format. The two names stay distinct because they denote different sides
-    // of a route; the parsing lives in one place so they cannot drift.
-    parse_channel_point(s)
-}
-
-// ============================================================================
-// Table Building (shared between from_maps and update)
-// ============================================================================
-
-/// Build structured routing tables from string maps
-///
-/// Parses string keys/values into structured types. Invalid entries are skipped.
-/// Used by both `from_maps()` and `update()` to eliminate duplicate parsing logic.
-/// Reverse C2M lookup: `(instance_id, instance_point_id)` → `(channel_id, channel_point_type, channel_point_id)`.
-///
-/// Built once from the forward C2M table at construction time so that
-/// instance-keyed callers (rule engine OnChange snapshot, instance-to-slot
-/// resolution) get O(1) lookups instead of O(N) `c2m_iter` scans.
+/// Reverse C2M lookup from an instance point to the physical source.
 pub type StructuredC2MReverseKey = (u32, u32);
-pub type StructuredC2MReverseTarget = (u32, PointKind, u32);
+pub type StructuredC2MReverseTarget = StructuredRouteKey;
 
-type BuiltTables = (
-    FxHashMap<StructuredRouteKey, C2MTarget>,
-    FxHashMap<StructuredM2CKey, M2CTarget>,
-    FxHashMap<StructuredRouteKey, C2CTarget>,
-    FxHashMap<StructuredC2MReverseKey, StructuredC2MReverseTarget>,
-);
+#[derive(Debug, Default)]
+struct BuiltTables {
+    c2m: FxHashMap<StructuredRouteKey, C2MTarget>,
+    m2c: FxHashMap<StructuredM2CKey, M2CTarget>,
+    c2c: FxHashMap<StructuredRouteKey, C2CTarget>,
+    c2m_reverse: FxHashMap<StructuredC2MReverseKey, StructuredC2MReverseTarget>,
+}
 
 fn build_tables(
     c2m_data: HashMap<String, String>,
     m2c_data: HashMap<String, String>,
     c2c_data: HashMap<String, String>,
 ) -> BuiltTables {
-    let mut c2m = FxHashMap::default();
-    let mut m2c = FxHashMap::default();
-    let mut c2c = FxHashMap::default();
-    let mut c2m_reverse = FxHashMap::default();
-
+    let mut tables = BuiltTables::default();
     for (k, v) in c2m_data {
-        if let (Some(key), Some(target)) = (parse_route_key(&k), parse_c2m_target(&v)) {
-            // forward: (channel, type, point) → (instance, point)
-            c2m.insert(key, target);
-            // reverse: (instance, point) → (channel, type, point)
-            //
-            // If multiple channels fan into the same instance point, the
-            // last wins — that is the same forward-table semantic (HashMap
-            // insert overwrite), so the two stay consistent.
-            c2m_reverse.insert((target.instance_id, target.point_id), key);
+        if let (Some(key), Some(target)) = (parse_channel_point(&k), parse_c2m_target(&v)) {
+            tables.c2m.insert(key, target);
+            // Keep the last source encountered for each instance point.
+            tables
+                .c2m_reverse
+                .insert((target.instance_id, target.point_id), key);
         }
     }
     for (k, v) in m2c_data {
-        if let (Some(key), Some(parts)) = (parse_route_key(&k), parse_channel_point(&v)) {
-            m2c.insert(key, m2c_from_parts(parts));
+        if let (Some(key), Some(parts)) = (parse_channel_point(&k), parse_channel_point(&v)) {
+            tables.m2c.insert(key, m2c_from_parts(parts));
         }
     }
     for (k, v) in c2c_data {
-        // parse_c2c_value accepts both "ch:type:point" (identity transform)
-        // and "ch:type:point|scale|offset" formats — single parse path.
-        if let (Some(key), Some(target)) = (parse_route_key(&k), parse_c2c_value(&v)) {
-            c2c.insert(key, target);
+        if let (Some(key), Some(target)) = (parse_channel_point(&k), parse_c2c_value(&v)) {
+            tables.c2c.insert(key, target);
         }
     }
-
-    (c2m, m2c, c2c, c2m_reverse)
+    tables
 }
 
-// ============================================================================
-// RoutingCache
-// ============================================================================
-
-/// Application-layer routing cache for C2M, C2C and M2C routing
-///
-/// Uses independent ArcSwap for each table, enabling fine-grained copy-on-write:
-/// - Modifying C2C only clones the C2C table, not C2M or M2C
-/// - Reduces unnecessary HashMap cloning by 2/3 for single-table updates
-///
-/// ## Performance
-/// - Read: `ArcSwap::load()` (~5ns) + `FxHashMap::get()` (~20ns) = ~25ns total
-/// - Write: Clone only the modified table + `ArcSwap::store()` (atomic pointer swap)
-///
-/// ## Hot Path Usage
-/// For hot paths like `write_channel_batch`, use `lookup_*_by_parts()` methods
-/// which take structured keys directly, avoiding temporary String allocation.
-///
-/// ## Consistency Note
-/// The three tables are updated independently (not atomically together).
-/// This is acceptable because:
-/// 1. `update()` is a cold path (config reload), not hot path
-/// 2. Each table's snapshot is always consistent
-/// 3. C2M, M2C, C2C are logically independent mappings
-#[derive(Debug)]
+/// Routing indexes published as a single snapshot. Each lookup, hash or
+/// statistics call sees one version, even during a concurrent reload.
+#[derive(Debug, Default)]
 pub struct RoutingCache {
-    /// C2M routing: (channel_id, point_type, point_id) -> instance target
-    c2m: ArcSwap<FxHashMap<StructuredRouteKey, C2MTarget>>,
-    /// C2C routing: (channel_id, point_type, point_id) -> channel target
-    c2c: ArcSwap<FxHashMap<StructuredRouteKey, C2CTarget>>,
-    /// M2C routing: (instance_id, point_type, point_id) -> channel target
-    m2c: ArcSwap<FxHashMap<StructuredM2CKey, M2CTarget>>,
-    /// Reverse C2M routing: (instance_id, instance_point_id) -> (channel_id, point_type, point_id)
-    ///
-    /// Built from the forward C2M table at construction/reload time. Lets
-    /// rule-engine OnChange snapshot and instance-to-slot resolvers do an
-    /// O(1) reverse lookup instead of scanning c2m_iter().
-    c2m_reverse: ArcSwap<FxHashMap<StructuredC2MReverseKey, StructuredC2MReverseTarget>>,
+    tables: ArcSwap<BuiltTables>,
 }
 
 impl RoutingCache {
-    /// Create an empty routing cache
+    /// Create an empty routing cache.
     pub fn new() -> Self {
-        Self {
-            c2m: ArcSwap::from_pointee(FxHashMap::default()),
-            c2c: ArcSwap::from_pointee(FxHashMap::default()),
-            m2c: ArcSwap::from_pointee(FxHashMap::default()),
-            c2m_reverse: ArcSwap::from_pointee(FxHashMap::default()),
-        }
+        Self::default()
     }
 
     /// Construct routing cache from raw HashMap data
@@ -351,36 +274,20 @@ impl RoutingCache {
         m2c_data: HashMap<String, String>,
         c2c_data: HashMap<String, String>,
     ) -> Self {
-        let (c2m, m2c, c2c, c2m_reverse) = build_tables(c2m_data, m2c_data, c2c_data);
         Self {
-            c2m: ArcSwap::from_pointee(c2m),
-            c2c: ArcSwap::from_pointee(c2c),
-            m2c: ArcSwap::from_pointee(m2c),
-            c2m_reverse: ArcSwap::from_pointee(c2m_reverse),
+            tables: ArcSwap::from_pointee(build_tables(c2m_data, m2c_data, c2c_data)),
         }
     }
 
-    /// Update routing cache with new data (independent table replacement)
-    ///
-    /// Builds new snapshots for each table and replaces them independently.
-    /// Used during hot-reload. Each table's snapshot is always consistent.
-    ///
-    /// Note: The three tables are NOT updated atomically together.
-    /// This is acceptable because update() is a cold path and the tables
-    /// are logically independent (C2M, M2C, C2C don't cross-reference each other).
+    /// Replace all routes and the reverse index in one atomic swap.
     pub fn update(
         &self,
         c2m_data: HashMap<String, String>,
         m2c_data: HashMap<String, String>,
         c2c_data: HashMap<String, String>,
     ) {
-        let (new_c2m, new_m2c, new_c2c, new_c2m_reverse) =
-            build_tables(c2m_data, m2c_data, c2c_data);
-        // Independent replacement - each table is atomically swapped
-        self.c2m.store(Arc::new(new_c2m));
-        self.c2c.store(Arc::new(new_c2c));
-        self.m2c.store(Arc::new(new_m2c));
-        self.c2m_reverse.store(Arc::new(new_c2m_reverse));
+        self.tables
+            .store(Arc::new(build_tables(c2m_data, m2c_data, c2c_data)));
     }
 
     /// Lookup C2M routing by string key (parses key first)
@@ -402,8 +309,8 @@ impl RoutingCache {
     /// }
     /// ```
     pub fn lookup_c2m(&self, key: &str) -> Option<C2MTarget> {
-        let structured_key = parse_route_key(key)?;
-        self.c2m.load().get(&structured_key).copied()
+        let (id, kind, point) = parse_channel_point(key)?;
+        self.lookup_c2m_by_parts(id, kind, point)
     }
 
     /// Lookup C2M routing by structured key (zero-allocation)
@@ -433,8 +340,9 @@ impl RoutingCache {
         point_kind: PointKind,
         point_id: u32,
     ) -> Option<C2MTarget> {
-        self.c2m
+        self.tables
             .load()
+            .c2m
             .get(&(channel_id, point_kind, point_id))
             .copied()
     }
@@ -452,8 +360,9 @@ impl RoutingCache {
         instance_id: u32,
         instance_point_id: u32,
     ) -> Option<(u32, PointKind, u32)> {
-        self.c2m_reverse
+        self.tables
             .load()
+            .c2m_reverse
             .get(&(instance_id, instance_point_id))
             .copied()
     }
@@ -477,8 +386,8 @@ impl RoutingCache {
     /// }
     /// ```
     pub fn lookup_m2c(&self, key: &str) -> Option<M2CTarget> {
-        let structured_key = parse_route_key(key)?;
-        self.m2c.load().get(&structured_key).copied()
+        let (id, kind, point) = parse_channel_point(key)?;
+        self.lookup_m2c_by_parts(id, kind, point)
     }
 
     /// Lookup M2C routing by structured key (zero-allocation)
@@ -489,8 +398,9 @@ impl RoutingCache {
         point_kind: PointKind,
         point_id: u32,
     ) -> Option<M2CTarget> {
-        self.m2c
+        self.tables
             .load()
+            .m2c
             .get(&(instance_id, point_kind, point_id))
             .copied()
     }
@@ -522,18 +432,20 @@ impl RoutingCache {
         point_kind: PointKind,
         point_id: u32,
     ) -> Option<C2CTarget> {
-        self.c2c
+        self.tables
             .load()
+            .c2c
             .get(&(channel_id, point_kind, point_id))
             .copied()
     }
 
     /// Get cache statistics
     pub fn stats(&self) -> RoutingCacheStats {
+        let tables = self.tables.load();
         RoutingCacheStats {
-            c2m_count: self.c2m.load().len(),
-            m2c_count: self.m2c.load().len(),
-            c2c_count: self.c2c.load().len(),
+            c2m_count: tables.c2m.len(),
+            m2c_count: tables.m2c.len(),
+            c2c_count: tables.c2c.len(),
         }
     }
 
@@ -552,8 +464,8 @@ impl RoutingCache {
     /// ```
     #[inline]
     pub fn c2m_iter(&self) -> Vec<(StructuredRouteKey, C2MTarget)> {
-        let c2m = self.c2m.load();
-        c2m.iter().map(|(&k, &v)| (k, v)).collect()
+        let snapshot = self.tables.load();
+        snapshot.c2m.iter().map(|(&k, &v)| (k, v)).collect()
     }
 
     /// Iterate over all M2C routes (for building reverse mappings)
@@ -561,60 +473,18 @@ impl RoutingCache {
     /// Returns a Vec of all M2C routes.
     #[inline]
     pub fn m2c_iter(&self) -> Vec<(StructuredM2CKey, M2CTarget)> {
-        let m2c = self.m2c.load();
-        m2c.iter().map(|(&k, &v)| (k, v)).collect()
+        let snapshot = self.tables.load();
+        snapshot.m2c.iter().map(|(&k, &v)| (k, v)).collect()
     }
-}
 
-impl Default for RoutingCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Routing cache statistics
-#[derive(Debug, Clone)]
-pub struct RoutingCacheStats {
-    pub c2m_count: usize,
-    pub m2c_count: usize,
-    pub c2c_count: usize,
-}
-
-// ============================================================================
-// Content Hash for Cross-Process Synchronization
-// ============================================================================
-
-impl RoutingCache {
-    /// Compute a content hash for routing cache synchronization
-    ///
-    /// This hash is used to detect routing configuration mismatches between
-    /// processes (e.g., io and automation). When shared memory is created,
-    /// the hash is stored in the header. When opened, the hash is verified
-    /// to ensure both processes are using the same routing configuration.
-    ///
-    /// ## Hash Algorithm
-    /// Uses FxHash (fast, non-cryptographic) over:
-    /// - Sorted C2M entries: (channel_id, point_type, point_id) → (instance_id, point_id)
-    /// - Sorted M2C entries: (instance_id, point_type, point_id) → (channel_id, point_type, point_id)
-    ///
-    /// ## Determinism
-    /// The hash is deterministic: same routing content → same hash.
-    /// Uses sorted iteration to ensure order independence.
+    /// Hash sorted C2M and M2C routes from the same version, independent
+    /// of insertion order and C2C forwarding configuration.
     pub fn content_hash(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-
-        // Load BOTH guards before iterating: update() swaps them sequentially,
-        // so two independent loads can mix one old and one new snapshot,
-        // producing a hash that corresponds to no real state. A concurrent
-        // update racing with this read still produces either old-pair or
-        // new-pair (the worst case is one extra reset), but never a
-        // chimera that could coincidentally equal a prior hash.
-        let c2m = self.c2m.load();
-        let m2c = self.m2c.load();
-
+        let tables = self.tables.load();
         let mut hasher = rustc_hash::FxHasher::default();
 
-        let mut c2m_entries: Vec<_> = c2m.iter().map(|(k, v)| (*k, *v)).collect();
+        let mut c2m_entries: Vec<_> = tables.c2m.iter().map(|(k, v)| (*k, *v)).collect();
         c2m_entries
             .sort_by_key(|((ch_id, kind, pt_id), _)| (*ch_id, point_kind_order(*kind), *pt_id));
         for ((ch_id, kind, pt_id), target) in c2m_entries {
@@ -625,7 +495,7 @@ impl RoutingCache {
             target.point_id.hash(&mut hasher);
         }
 
-        let mut m2c_entries: Vec<_> = m2c.iter().map(|(k, v)| (*k, *v)).collect();
+        let mut m2c_entries: Vec<_> = tables.m2c.iter().map(|(k, v)| (*k, *v)).collect();
         m2c_entries
             .sort_by_key(|((inst_id, kind, pt_id), _)| (*inst_id, point_kind_order(*kind), *pt_id));
         for ((inst_id, kind, pt_id), target) in m2c_entries {
@@ -643,10 +513,25 @@ impl RoutingCache {
     }
 }
 
+/// Routing cache statistics
+#[derive(Debug, Clone)]
+pub struct RoutingCacheStats {
+    pub c2m_count: usize,
+    pub m2c_count: usize,
+    pub c2c_count: usize,
+}
+
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)] // Tests can use unwrap for clarity
 mod tests {
     use super::*;
+    use anyhow::Context;
+
+    fn routes(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|&(key, value)| (key.into(), value.into()))
+            .collect()
+    }
 
     #[test]
     fn test_routing_cache_creation() {
@@ -657,25 +542,26 @@ mod tests {
     }
 
     #[test]
-    fn test_from_maps() {
-        let mut c2m_data = HashMap::new();
-        c2m_data.insert("2:T:1".to_string(), "23:M:1".to_string());
+    fn test_from_maps() -> anyhow::Result<()> {
+        let c2m_data = routes(&[("2:T:1", "23:M:1")]);
 
-        let mut m2c_data = HashMap::new();
-        m2c_data.insert("23:A:4".to_string(), "2:A:1".to_string());
+        let m2c_data = routes(&[("23:A:4", "2:A:1")]);
 
-        let mut c2c_data = HashMap::new();
-        c2c_data.insert("1001:T:1".to_string(), "1002:T:5".to_string());
+        let c2c_data = routes(&[("1001:T:1", "1002:T:5")]);
 
         let cache = RoutingCache::from_maps(c2m_data, m2c_data, c2c_data);
 
         // Verify C2M lookup returns structured type
-        let c2m = cache.lookup_c2m("2:T:1").unwrap();
+        let c2m = cache
+            .lookup_c2m("2:T:1")
+            .context("expected configured route")?;
         assert_eq!(c2m.instance_id, 23);
         assert_eq!(c2m.point_id, 1);
 
         // Verify M2C lookup returns structured type
-        let m2c = cache.lookup_m2c("23:A:4").unwrap();
+        let m2c = cache
+            .lookup_m2c("23:A:4")
+            .context("expected configured route")?;
         assert_eq!(m2c.channel_id, 2);
         assert_eq!(m2c.point_kind, PointKind::Action);
         assert_eq!(m2c.point_id, 1);
@@ -683,7 +569,7 @@ mod tests {
         // Verify C2C lookup returns structured type
         let c2c = cache
             .lookup_c2c_by_parts(1001, PointKind::Telemetry, 1)
-            .unwrap();
+            .context("expected configured route")?;
         assert_eq!(c2c.channel_id, 1002);
         assert_eq!(c2c.point_kind, PointKind::Telemetry);
         assert_eq!(c2c.point_id, 5);
@@ -692,29 +578,28 @@ mod tests {
         assert_eq!(stats.c2m_count, 1);
         assert_eq!(stats.m2c_count, 1);
         assert_eq!(stats.c2c_count, 1);
+        Ok(())
     }
 
     #[test]
-    fn test_by_parts_lookup() {
-        let mut c2m_data = HashMap::new();
-        c2m_data.insert("2:T:1".to_string(), "23:M:1".to_string());
+    fn test_by_parts_lookup() -> anyhow::Result<()> {
+        let c2m_data = routes(&[("2:T:1", "23:M:1")]);
 
-        let mut c2c_data = HashMap::new();
-        c2c_data.insert("1001:T:1".to_string(), "1002:T:5".to_string());
+        let c2c_data = routes(&[("1001:T:1", "1002:T:5")]);
 
         let cache = RoutingCache::from_maps(c2m_data, HashMap::new(), c2c_data);
 
         // Test C2M by_parts lookup
         let c2m = cache
             .lookup_c2m_by_parts(2, PointKind::Telemetry, 1)
-            .unwrap();
+            .context("expected configured route")?;
         assert_eq!(c2m.instance_id, 23);
         assert_eq!(c2m.point_id, 1);
 
         // Test C2C by_parts lookup
         let c2c = cache
             .lookup_c2c_by_parts(1001, PointKind::Telemetry, 1)
-            .unwrap();
+            .context("expected configured route")?;
         assert_eq!(c2c.channel_id, 1002);
         assert_eq!(c2c.point_id, 5);
 
@@ -729,61 +614,62 @@ mod tests {
                 .lookup_c2c_by_parts(999, PointKind::Telemetry, 1)
                 .is_none()
         );
+        Ok(())
     }
 
     #[test]
-    fn test_update() {
+    fn test_update() -> anyhow::Result<()> {
         let cache = RoutingCache::new();
 
-        let mut c2m_data = HashMap::new();
-        c2m_data.insert("2:T:1".to_string(), "23:M:1".to_string());
+        let c2m_data = routes(&[("2:T:1", "23:M:1")]);
 
-        let mut m2c_data = HashMap::new();
-        m2c_data.insert("23:A:4".to_string(), "2:A:1".to_string());
+        let m2c_data = routes(&[("23:A:4", "2:A:1")]);
 
-        let mut c2c_data = HashMap::new();
-        c2c_data.insert("1001:S:2".to_string(), "1002:S:3".to_string());
+        let c2c_data = routes(&[("1001:S:2", "1002:S:3")]);
 
         cache.update(c2m_data, m2c_data, c2c_data);
 
         // Verify updated values
-        let c2m = cache.lookup_c2m("2:T:1").unwrap();
+        let c2m = cache
+            .lookup_c2m("2:T:1")
+            .context("expected configured route")?;
         assert_eq!(c2m.instance_id, 23);
         assert_eq!(c2m.point_id, 1);
 
-        let m2c = cache.lookup_m2c("23:A:4").unwrap();
+        let m2c = cache
+            .lookup_m2c("23:A:4")
+            .context("expected configured route")?;
         assert_eq!(m2c.channel_id, 2);
         assert_eq!(m2c.point_kind, PointKind::Action);
         assert_eq!(m2c.point_id, 1);
 
         let c2c = cache
             .lookup_c2c_by_parts(1001, PointKind::Status, 2)
-            .unwrap();
+            .context("expected configured route")?;
         assert_eq!(c2c.channel_id, 1002);
         assert_eq!(c2c.point_kind, PointKind::Status);
         assert_eq!(c2c.point_id, 3);
+        Ok(())
     }
 
     #[test]
     fn test_parse_invalid_targets() {
         // Invalid format should be skipped
-        let mut c2m_data = HashMap::new();
-        c2m_data.insert("valid:T:1".to_string(), "23:M:1".to_string());
-        c2m_data.insert("invalid:T:2".to_string(), "not:a:valid:target".to_string());
-        c2m_data.insert("also_invalid".to_string(), "short".to_string());
+        let c2m_data = routes(&[
+            ("valid:T:1", "23:M:1"),
+            ("invalid:T:2", "not:a:valid:target"),
+            ("also_invalid", "short"),
+        ]);
 
         let cache = RoutingCache::from_maps(c2m_data, HashMap::new(), HashMap::new());
 
-        // Only valid entry should be present (note: "valid" parses as channel_id fails)
-        // Actually "valid" won't parse as u32, so none will be present
+        // Even "valid" is not a numeric channel ID.
         assert_eq!(cache.stats().c2m_count, 0);
     }
 
     #[test]
     fn test_parse_valid_numeric_keys() {
-        let mut c2m_data = HashMap::new();
-        c2m_data.insert("100:T:1".to_string(), "23:M:1".to_string());
-        c2m_data.insert("100:T:2".to_string(), "23:M:2".to_string());
+        let c2m_data = routes(&[("100:T:1", "23:M:1"), ("100:T:2", "23:M:2")]);
 
         let cache = RoutingCache::from_maps(c2m_data, HashMap::new(), HashMap::new());
 
@@ -794,13 +680,13 @@ mod tests {
 
     #[test]
     fn test_c2m_iter() {
-        let mut c2m_data = HashMap::new();
-        c2m_data.insert("1001:T:1".to_string(), "5:M:10".to_string());
-        c2m_data.insert("1001:T:2".to_string(), "5:M:20".to_string());
-        c2m_data.insert("1002:S:1".to_string(), "6:M:30".to_string());
+        let c2m_data = routes(&[
+            ("1001:T:1", "5:M:10"),
+            ("1001:T:2", "5:M:20"),
+            ("1002:S:1", "6:M:30"),
+        ]);
 
-        let mut m2c_data = HashMap::new();
-        m2c_data.insert("5:A:1".to_string(), "1001:C:1".to_string());
+        let m2c_data = routes(&[("5:A:1", "1001:C:1")]);
 
         let cache = RoutingCache::from_maps(c2m_data, m2c_data, HashMap::new());
 
@@ -827,13 +713,36 @@ mod tests {
     // ========== Content Hash Tests ==========
 
     #[test]
-    fn test_content_hash_deterministic() {
-        let mut c2m_data = HashMap::new();
-        c2m_data.insert("1001:T:1".to_string(), "5:M:10".to_string());
-        c2m_data.insert("1001:T:2".to_string(), "5:M:20".to_string());
+    fn reload_never_mixes_versions_within_a_hash_or_stats_read() {
+        let cache = RoutingCache::new();
+        let empty = cache.content_hash();
+        let populated = || routes(&[("2:T:1", "23:M:1")]);
+        let commands = || routes(&[("23:A:4", "2:A:1")]);
+        let full = RoutingCache::from_maps(populated(), commands(), HashMap::new()).content_hash();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..2_000 {
+                    cache.update(populated(), commands(), HashMap::new());
+                    cache.update(HashMap::new(), HashMap::new(), HashMap::new());
+                }
+            });
+            start.wait();
+            for _ in 0..10_000 {
+                let stats = cache.stats();
+                assert_eq!(stats.c2m_count, stats.m2c_count);
+                let hash = cache.content_hash();
+                assert!(hash == empty || hash == full, "mixed route versions");
+            }
+        });
+    }
 
-        let mut m2c_data = HashMap::new();
-        m2c_data.insert("5:A:1".to_string(), "1001:C:1".to_string());
+    #[test]
+    fn test_content_hash_deterministic() {
+        let c2m_data = routes(&[("1001:T:1", "5:M:10"), ("1001:T:2", "5:M:20")]);
+
+        let m2c_data = routes(&[("5:A:1", "1001:C:1")]);
 
         // Create two caches with same data
         let cache1 = RoutingCache::from_maps(c2m_data.clone(), m2c_data.clone(), HashMap::new());
@@ -845,14 +754,12 @@ mod tests {
 
     #[test]
     fn test_content_hash_differs_on_data_change() {
-        let mut c2m_data = HashMap::new();
-        c2m_data.insert("1001:T:1".to_string(), "5:M:10".to_string());
+        let c2m_data = routes(&[("1001:T:1", "5:M:10")]);
 
         let cache1 = RoutingCache::from_maps(c2m_data, HashMap::new(), HashMap::new());
 
         // Different data
-        let mut c2m_data2 = HashMap::new();
-        c2m_data2.insert("1001:T:1".to_string(), "6:M:10".to_string()); // Different instance_id
+        let c2m_data2 = routes(&[("1001:T:1", "6:M:10")]);
 
         let cache2 = RoutingCache::from_maps(c2m_data2, HashMap::new(), HashMap::new());
 
@@ -863,20 +770,15 @@ mod tests {
     #[test]
     fn test_content_hash_empty_cache() {
         let cache = RoutingCache::new();
-        // Empty cache should still produce a valid hash
-        let hash = cache.content_hash();
-        // Just verify it produces a valid hash (any u64 is valid)
-        let _ = hash;
+        assert_eq!(cache.content_hash(), RoutingCache::default().content_hash());
     }
 
     #[test]
     fn test_content_hash_c2c_not_included() {
-        let mut c2m_data = HashMap::new();
-        c2m_data.insert("1001:T:1".to_string(), "5:M:10".to_string());
+        let c2m_data = routes(&[("1001:T:1", "5:M:10")]);
 
         // Cache with C2C
-        let mut c2c_data = HashMap::new();
-        c2c_data.insert("1001:T:1".to_string(), "1002:T:1".to_string());
+        let c2c_data = routes(&[("1001:T:1", "1002:T:1")]);
 
         let cache1 = RoutingCache::from_maps(c2m_data.clone(), HashMap::new(), HashMap::new());
         let cache2 = RoutingCache::from_maps(c2m_data, HashMap::new(), c2c_data);

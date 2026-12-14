@@ -1,6 +1,5 @@
 //! Alarm-rule reads from the SHM live-state plane.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,8 +12,8 @@ use aether_shm_bridge::{
     SlotSnapshot, SlotSource,
 };
 use aether_sqlite_topology::{
-    SqliteLiveTopologySnapshot, layouts_match, load_sqlite_live_topology, open_read_topology,
-    parse_point_kind,
+    LogicalPointRoutes, SqliteLiveTopologySnapshot, layouts_match, load_sqlite_live_topology,
+    open_read_topology, parse_point_kind,
 };
 use anyhow::Context;
 use arc_swap::ArcSwap;
@@ -22,41 +21,6 @@ use sqlx::SqlitePool;
 
 use crate::config::AlarmConfig;
 use crate::models::AlertRule;
-
-/// In-memory instance-to-channel routing snapshot used by alarm reads.
-#[derive(Debug, Clone, Default)]
-pub struct AlarmRouting {
-    measurements: HashMap<(u32, u32), PhysicalPointAddress>,
-    actions: HashMap<(u32, u32), PhysicalPointAddress>,
-}
-
-impl AlarmRouting {
-    /// Builds routing from `(instance_id, point_id, channel_target)` entries.
-    #[must_use]
-    pub fn from_entries(
-        measurements: impl IntoIterator<Item = (u32, u32, PhysicalPointAddress)>,
-        actions: impl IntoIterator<Item = (u32, u32, PhysicalPointAddress)>,
-    ) -> Self {
-        Self {
-            measurements: measurements
-                .into_iter()
-                .map(|(instance_id, point_id, target)| ((instance_id, point_id), target))
-                .collect(),
-            actions: actions
-                .into_iter()
-                .map(|(instance_id, point_id, target)| ((instance_id, point_id), target))
-                .collect(),
-        }
-    }
-
-    fn measurement(&self, instance_id: u32, point_id: u32) -> Option<PhysicalPointAddress> {
-        self.measurements.get(&(instance_id, point_id)).copied()
-    }
-
-    fn action(&self, instance_id: u32, point_id: u32) -> Option<PhysicalPointAddress> {
-        self.actions.get(&(instance_id, point_id)).copied()
-    }
-}
 
 /// Health source used until the dedicated SHM channel-health plane is enabled.
 #[cfg(test)]
@@ -116,7 +80,8 @@ pub struct ShmAlarmValueSource {
 struct AlarmValueGeneration {
     slots: Arc<dyn SlotSource>,
     manifest: Arc<ChannelPointManifest>,
-    routing: Arc<AlarmRouting>,
+    measurements: LogicalPointRoutes,
+    actions: LogicalPointRoutes,
     channel_health: Arc<dyn ChannelHealthSource>,
     topology: Option<Arc<ShmReadTopologyGeneration>>,
     digest: u64,
@@ -129,7 +94,8 @@ impl ShmAlarmValueSource {
     pub fn new<S, H>(
         slots: Arc<S>,
         manifest: Arc<ChannelPointManifest>,
-        routing: Arc<AlarmRouting>,
+        measurements: LogicalPointRoutes,
+        actions: LogicalPointRoutes,
         channel_health: Arc<H>,
     ) -> Self
     where
@@ -140,7 +106,8 @@ impl ShmAlarmValueSource {
             current: ArcSwap::from_pointee(AlarmValueGeneration {
                 slots,
                 manifest,
-                routing,
+                measurements,
+                actions,
                 channel_health,
                 topology: None,
                 digest: 0,
@@ -157,47 +124,32 @@ impl ShmAlarmValueSource {
     ) -> PortResult<bool> {
         let snapshot = load_sqlite_live_topology(pool).await?;
         let current = self.current.load_full();
-        let physical_current = current
-            .topology
-            .as_ref()
-            .is_some_and(|topology| topology.validate_layouts().is_ok());
-        if current.digest == snapshot.digest() && physical_current {
-            return Ok(false);
-        }
-
-        let lazy_route_only = current.digest != snapshot.digest()
-            && current
-                .topology
-                .as_ref()
-                .is_some_and(|topology| topology.publication_epoch() == 0);
-        let physical_layout_unchanged = current
-            .topology
-            .as_ref()
-            .is_some_and(|topology| layouts_match(topology, &snapshot));
-        if physical_layout_unchanged && (physical_current || lazy_route_only) {
-            let routing = Arc::new(alarm_routing_from_snapshot(&snapshot));
-            let topology = Arc::clone(current.topology.as_ref().ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Permanent,
-                    "validated alarm generation is missing its SHM topology",
-                )
-            })?);
-            let next = Arc::new(AlarmValueGeneration {
-                slots: Arc::clone(&current.slots),
-                manifest: Arc::clone(&current.manifest),
-                routing,
-                channel_health: Arc::clone(&current.channel_health),
-                topology: Some(Arc::clone(&topology)),
-                digest: snapshot.digest(),
-            });
-            if physical_current {
-                topology
-                    .with_validated_authority(|| self.current.store(next))
-                    .map_err(retryable_topology_transition)?;
-            } else {
-                self.current.store(next);
+        let digest = snapshot.digest();
+        if let Some(topology) = &current.topology {
+            let validated = topology.validate_layouts().is_ok();
+            if validated && digest == current.digest {
+                return Ok(false);
             }
-            return Ok(true);
+            // Before the first IO publication a route-only edit can still
+            // update subscriptions. A previously pinned reader must revalidate.
+            let lazy_edit = digest != current.digest && topology.publication_epoch() == 0;
+            if (validated || lazy_edit) && layouts_match(topology, &snapshot) {
+                let (_, _, measurements, actions) = snapshot.into_read_parts();
+                let next = Arc::new(AlarmValueGeneration::from_topology(
+                    Arc::clone(topology),
+                    measurements,
+                    actions,
+                    digest,
+                ));
+                if validated {
+                    topology
+                        .with_validated_authority(|| self.current.store(next))
+                        .map_err(retryable_topology_transition)?;
+                } else {
+                    self.current.store(next);
+                }
+                return Ok(true);
+            }
         }
 
         let config = config.clone();
@@ -211,14 +163,14 @@ impl ShmAlarmValueSource {
                     )
                 })??;
         let candidate = Arc::new(candidate);
-        let topology = Arc::clone(candidate.topology.as_ref().ok_or_else(|| {
+        let topology = candidate.topology.as_ref().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Permanent,
                 "validated alarm generation is missing its SHM topology",
             )
-        })?);
+        })?;
         topology
-            .with_validated_authority(|| self.current.store(candidate))
+            .with_validated_authority(|| self.current.store(Arc::clone(&candidate)))
             .map_err(retryable_topology_transition)?;
         Ok(true)
     }
@@ -233,6 +185,23 @@ impl ShmAlarmValueSource {
 }
 
 impl AlarmValueGeneration {
+    fn from_topology(
+        topology: Arc<ShmReadTopologyGeneration>,
+        measurements: LogicalPointRoutes,
+        actions: LogicalPointRoutes,
+        digest: u64,
+    ) -> Self {
+        Self {
+            slots: topology.point_source().clone(),
+            manifest: Arc::clone(topology.point_manifest()),
+            measurements,
+            actions,
+            channel_health: topology.channel_health().clone(),
+            topology: Some(topology),
+            digest,
+        }
+    }
+
     fn read_point(&self, point: PhysicalPointAddress) -> PortResult<Option<SlotSnapshot>> {
         let Some(slot) = self.manifest.slot_for(point) else {
             return Ok(None);
@@ -266,17 +235,16 @@ impl AlarmValueGeneration {
                     .ok_or_else(|| invalid_rule_target(rule, "unsupported channel point type"))?,
                 point_id,
             )),
-            ("inst", "M") => {
-                let Some(target) = self.routing.measurement(owner_id, point_id) else {
-                    return Ok(None);
+            ("inst", kind @ ("M" | "A")) => {
+                let routes = if kind == "M" {
+                    &self.measurements
+                } else {
+                    &self.actions
                 };
-                ResolvedAlarmTarget::Point(target)
-            },
-            ("inst", "A") => {
-                let Some(target) = self.routing.action(owner_id, point_id) else {
-                    return Ok(None);
-                };
-                ResolvedAlarmTarget::Point(target)
+                return Ok(routes
+                    .get(&(owner_id, point_id))
+                    .copied()
+                    .map(ResolvedAlarmTarget::Point));
             },
             _ => {
                 return Err(invalid_rule_target(
@@ -430,8 +398,7 @@ fn build_alarm_generation(
     validate_physical: bool,
 ) -> PortResult<AlarmValueGeneration> {
     let digest = snapshot.digest();
-    let routing = Arc::new(alarm_routing_from_snapshot(&snapshot));
-    let (point_manifest, health_manifest, _, _) = snapshot.into_parts();
+    let (point_manifest, health_manifest, measurements, actions) = snapshot.into_read_parts();
     let opened = open_read_topology(
         Arc::new(point_manifest),
         Arc::new(health_manifest),
@@ -446,20 +413,12 @@ fn build_alarm_generation(
     } else {
         opened?
     };
-    let slots: Arc<dyn SlotSource> = topology.point_source().clone();
-    let channel_health: Arc<dyn ChannelHealthSource> = topology.channel_health().clone();
-    Ok(AlarmValueGeneration {
-        slots,
-        manifest: Arc::clone(topology.point_manifest()),
-        routing,
-        channel_health,
-        topology: Some(topology),
+    Ok(AlarmValueGeneration::from_topology(
+        topology,
+        measurements,
+        actions,
         digest,
-    })
-}
-
-fn alarm_routing_from_snapshot(snapshot: &SqliteLiveTopologySnapshot) -> AlarmRouting {
-    AlarmRouting::from_entries(snapshot.measurement_routes(), snapshot.action_routes())
+    ))
 }
 
 fn retryable_topology_transition(error: PortError) -> PortError {
@@ -484,7 +443,8 @@ mod tests {
     };
 
     use super::{
-        AlarmRouting, AlarmValueGeneration, AlarmValueSource, NoChannelHealth, ShmAlarmValueSource,
+        AlarmValueGeneration, AlarmValueSource, LogicalPointRoutes, NoChannelHealth,
+        ShmAlarmValueSource,
     };
     use crate::models::AlertRule;
 
@@ -550,26 +510,22 @@ mod tests {
                 SlotSnapshot::new(7.0, 1_001, aether_domain::PointQuality::Good),
             ),
         ]);
-        let routing = AlarmRouting::from_entries(
-            [(
-                100,
-                5,
-                PhysicalPointAddress::from_raw_ids(10, PointKind::Telemetry, 1),
-            )],
-            [(
-                100,
-                8,
-                PhysicalPointAddress::from_raw_ids(10, PointKind::Action, 0),
-            )],
-        );
-
+        let measurements = LogicalPointRoutes::from([(
+            (100, 5),
+            PhysicalPointAddress::from_raw_ids(10, PointKind::Telemetry, 1),
+        )]);
+        let actions = LogicalPointRoutes::from([(
+            (100, 8),
+            PhysicalPointAddress::from_raw_ids(10, PointKind::Action, 0),
+        )]);
         ShmAlarmValueSource::new(
             Arc::new(StubSlots {
                 slot_count: manifest.slot_count(),
                 values,
             }),
             Arc::new(manifest),
-            Arc::new(routing),
+            measurements,
+            actions,
             Arc::new(NoChannelHealth),
         )
     }
@@ -688,7 +644,8 @@ mod tests {
                 )]),
             }),
             Arc::new(old_manifest),
-            Arc::new(AlarmRouting::default()),
+            LogicalPointRoutes::new(),
+            LogicalPointRoutes::new(),
             Arc::new(NoChannelHealth),
         );
         let old_event = PointWatchEvent::new(10, PointKind::Telemetry, 0, 0)
@@ -712,7 +669,8 @@ mod tests {
                 )]),
             }),
             manifest: new_manifest,
-            routing: Arc::new(AlarmRouting::default()),
+            measurements: LogicalPointRoutes::new(),
+            actions: LogicalPointRoutes::new(),
             channel_health: Arc::new(NoChannelHealth),
             topology: None,
             digest: 1,

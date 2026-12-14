@@ -79,6 +79,13 @@ async fn live_snapshot_contains_validated_point_health_and_logical_routes() {
         vec![7]
     );
     assert_ne!(snapshot.digest(), 0);
+
+    let (points, health, measurements, actions) = snapshot.into_read_parts();
+    assert_eq!(measurements.get(&(10, 4)), Some(&measurement));
+    assert_eq!(actions.get(&(10, 5)), Some(&action));
+    assert!(points.slot_for(measurement).is_some());
+    assert!(points.slot_for(action).is_some());
+    assert_eq!(health.channel_ids().collect::<Vec<_>>(), vec![7]);
 }
 
 #[tokio::test]

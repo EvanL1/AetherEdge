@@ -1,27 +1,11 @@
 //! Output and HTTP-error helpers for aether commands.
 //!
-//! Two responsibilities live here:
-//!
-//! 1. stdout envelope formatting, a consistent shape for all commands:
-//!    - `print_success` / `print_error` / `print_ok` — the `--json` envelope
-//!      (`{"success": true, "data": ...}` / `{"success": false, "error": ...}`).
-//!    - `print_value` — a read command's payload: the `{success, data}` envelope
-//!      in `--json` mode, else pretty-printed JSON. The shared read-arm helper
-//!      across `net.rs`, `alarms.rs`, `channels.rs`, and the Task 10 modules.
-//!    - `print_action` / `action_message` — the same envelope logic specialized
-//!      for an action-only command (update/delete/enable/…): in `--json` mode
-//!      `print_action` forwards the server's response through `print_success`,
-//!      and in human mode it prints the server's `message` (via `action_message`)
-//!      or a caller-supplied fallback. Called from the command handlers
-//!      (`net.rs`, `alarms.rs`, and the Task 8–10 modules).
-//!
-//! 2. `parse_error_body` — turns a non-2xx HTTP response from a backend service
-//!    into an `anyhow::Error` that carries the server's own message. Unlike the
-//!    print helpers this runs on error paths regardless of `--json`, and is
-//!    called from the HTTP clients (`net.rs`, `alarms.rs`, `channels.rs`,
-//!    `models/client.rs`, …), not just from `main.rs`.
+//! CLI commands format the returned value for stdout. MCP tools forward the
+//! same value or error via `to_call_result` without printing to stdout.
 
+use reqwest::{RequestBuilder, Response};
 use serde::Serialize;
+use serde_json::Value;
 
 /// Print `{"success": true, "data": ...}` to stdout
 pub fn print_success(data: impl Serialize) {
@@ -85,6 +69,60 @@ pub fn print_value(data: &serde_json::Value, json: bool) {
     } else if let Ok(s) = serde_json::to_string_pretty(data) {
         println!("{s}");
     }
+}
+
+/// Keep human-readable labels outside the JSON envelope.
+pub(crate) fn print_labeled(
+    label: impl std::fmt::Display,
+    data: &Value,
+    json: bool,
+) -> anyhow::Result<()> {
+    if json {
+        print_success(data);
+    } else {
+        println!("{label}: {}", serde_json::to_string_pretty(data)?);
+    }
+    Ok(())
+}
+
+/// This prompt is separate from the API's explicit confirmation requirement.
+pub(crate) fn confirm_delete(target: impl std::fmt::Display) -> anyhow::Result<bool> {
+    println!("Delete {target}? [y/N]");
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let accepted = input.trim().eq_ignore_ascii_case("y");
+    if !accepted {
+        println!("Cancelled");
+    }
+    Ok(accepted)
+}
+
+/// For endpoints that expose the service's diagnostic message.
+pub(crate) async fn send_json(request: RequestBuilder, context: &str) -> anyhow::Result<Value> {
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        return Err(parse_error_body(context, response).await);
+    }
+    Ok(response.json().await?)
+}
+
+/// Some commands report only the status and accept an empty success body.
+pub(crate) async fn send_checked(
+    request: RequestBuilder,
+    context: &str,
+) -> anyhow::Result<Response> {
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        anyhow::bail!("{context}: {}", response.status());
+    }
+    Ok(response)
+}
+
+pub(crate) async fn send_checked_json(
+    request: RequestBuilder,
+    context: &str,
+) -> anyhow::Result<Value> {
+    Ok(send_checked(request, context).await?.json().await?)
 }
 
 /// Turn a non-2xx response into an `anyhow::Error` that carries the server's own message.
